@@ -22,14 +22,26 @@ export function AssigneePicker({channelId, client, t, onSelect, onClose}: Props)
 
     useEffect(() => {
         inputRef.current?.focus();
+        // A request already sent cannot be cancelled: once the term changes, its answer is for
+        // a search the user no longer sees and must not replace the current one.
+        let current = true;
         const timer = window.setTimeout(() => {
             void client.getMembers(channelId, term).then((result) => {
-                setMembers(result);
-                setActive(0);
-                setError('');
-            }).catch((reason: unknown) => setError(reason instanceof Error ? reason.message : String(reason)));
+                if (current) {
+                    setMembers(result);
+                    setActive(0);
+                    setError('');
+                }
+            }).catch((reason: unknown) => {
+                if (current) {
+                    setError(reason instanceof Error ? reason.message : String(reason));
+                }
+            });
         }, 250);
-        return () => window.clearTimeout(timer);
+        return () => {
+            current = false;
+            window.clearTimeout(timer);
+        };
     }, [channelId, client, term]);
 
     const options: Array<UserProfile | undefined> = [undefined, ...members];

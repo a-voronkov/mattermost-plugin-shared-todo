@@ -67,7 +67,7 @@ try {
     });
 
     await page.getByText('E2E parent todo').first().waitFor({timeout: 30_000});
-    await page.getByRole('button', {name: 'Assigned to me'}).first().waitFor({timeout: 10_000});
+    await page.getByRole('tab', {name: 'Assigned to me'}).first().waitFor({timeout: 10_000});
     // The tree: the parent shows its subtask progress.
     await page.getByText('1/2').first().waitFor({timeout: 10_000});
     ok = pluginErrors.length === 0;

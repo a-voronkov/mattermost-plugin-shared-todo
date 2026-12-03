@@ -1,4 +1,4 @@
-import React, {useMemo, useRef, useState} from 'react';
+import React, {useEffect, useMemo, useRef, useState} from 'react';
 
 import {ApiClient} from '../client';
 import type {Translator} from '../i18n';
@@ -34,6 +34,15 @@ export function AddTodoForm({channelId, siteURL, prefillMessage, postId, parentI
     // Guards the keyboard path too: Enter (or key repeat) while a request is pending would
     // otherwise create the todo again, with its notifications.
     const inFlight = useRef(false);
+    // The form closes itself after a submission only while it is still on screen: if it was
+    // closed meanwhile or replaced by a draft for another post, closing now would discard that.
+    const mounted = useRef(false);
+    useEffect(() => {
+        mounted.current = true;
+        return () => {
+            mounted.current = false;
+        };
+    }, []);
     const submit = async () => {
         if (inFlight.current) {
             return;
@@ -54,12 +63,18 @@ export function AddTodoForm({channelId, siteURL, prefillMessage, postId, parentI
                 post_id: postId || undefined,
                 reply_to_thread: postId ? reply : undefined,
             });
-            onClose();
+            if (mounted.current) {
+                onClose();
+            }
         } catch (reason) {
-            setError(reason instanceof Error ? reason.message : String(reason));
+            if (mounted.current) {
+                setError(reason instanceof Error ? reason.message : String(reason));
+            }
         } finally {
             inFlight.current = false;
-            setBusy(false);
+            if (mounted.current) {
+                setBusy(false);
+            }
         }
     };
     const onKeyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {

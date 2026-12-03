@@ -149,6 +149,29 @@ func TestParentAssigneeHearsAboutSubtaskProgress(t *testing.T) {
 	assert.Equal(t, before+1, toBob())
 }
 
+func TestDeletingAParentNotifiesTheAssigneesOfItsSubtasks(t *testing.T) {
+	f := newFixture(t)
+	parent, err := f.svc.Create(f.alice.Id, f.town.Id, CreateRequest{Message: "parent"})
+	require.NoError(t, err)
+	_, err = f.svc.Create(f.alice.Id, f.town.Id, CreateRequest{Message: "sub", ParentID: parent.ID, AssigneeID: f.bob.Id})
+	require.NoError(t, err)
+
+	before := 0
+	for _, e := range f.api.eventsNamed(WSEventAssignedChanged) {
+		if e.Broadcast.UserId == f.bob.Id {
+			before++
+		}
+	}
+	require.NoError(t, f.svc.Delete(f.alice.Id, f.town.Id, parent.ID))
+	after := 0
+	for _, e := range f.api.eventsNamed(WSEventAssignedChanged) {
+		if e.Broadcast.UserId == f.bob.Id {
+			after++
+		}
+	}
+	assert.Equal(t, before+1, after, "bob's subtask moved to the top level")
+}
+
 func TestAssignedCarriesWritePermission(t *testing.T) {
 	f := newFixture(t)
 	_, err := f.svc.Create(f.alice.Id, f.town.Id, CreateRequest{Message: "x", AssigneeID: f.bob.Id})

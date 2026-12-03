@@ -169,14 +169,24 @@ export function TodoItem({
     };
     // The tree pickers judge every choice against the channel's full list: with completed todos
     // hidden, the visible list misses the done links of a chain and would offer cycles.
+    // Only the latest opening's answer counts: a slower answer for a picker that was closed or
+    // reopened since must not replace the list or close the newer one.
+    const pickerRequest = useRef(0);
     const openTreePicker = (mode: 'add-existing' | 'make-parent') => {
         openPicker(mode);
         setFullTodos(null);
+        const request = ++pickerRequest.current;
         client.getTodos(todo.channel_id, true).then(
-            (response) => setFullTodos(response.todos),
+            (response) => {
+                if (request === pickerRequest.current) {
+                    setFullTodos(response.todos);
+                }
+            },
             (error) => {
-                setPickerMode('');
-                onError(errorMessage(error));
+                if (request === pickerRequest.current) {
+                    setPickerMode('');
+                    onError(errorMessage(error));
+                }
             },
         );
     };

@@ -1,5 +1,5 @@
 import React, {useEffect, useMemo, useRef, useState} from 'react';
-import {useDispatch, useSelector} from 'react-redux';
+import {useDispatch, useSelector, useStore} from 'react-redux';
 import type {Dispatch} from 'redux';
 
 import {
@@ -15,7 +15,7 @@ import {
     type PluginAction,
 } from '../actions';
 import {ApiClient} from '../client';
-import {loadAssigned, loadChannel, loadUsers} from '../data';
+import {loadAssigned, loadChannel, loadUsers, refreshAssignedIfShown, refreshChannelIfShown} from '../data';
 import {getTranslator} from '../i18n';
 import {selectCurrentChannelId, selectCurrentUser, selectPluginState, selectSiteURL} from '../selectors';
 import {buildTodoTree, type TodoTreeNode} from '../tree';
@@ -28,6 +28,7 @@ const errorText = (error: unknown) => error instanceof Error ? error.message : S
 
 export function SidebarRight(): React.ReactElement {
     const dispatch = useDispatch<Dispatch<PluginAction>>();
+    const store = useStore<RootState>();
     const plugin = useSelector(selectPluginState);
     const channelId = useSelector(selectCurrentChannelId);
     const currentUser = useSelector(selectCurrentUser);
@@ -80,20 +81,18 @@ export function SidebarRight(): React.ReactElement {
         }
     }, [client, dispatch, missingKey]);
 
+    // These run after an await: they read the store as it is then, not the render's snapshot.
     const refreshAfterMutation = async (changedChannelId: string) => {
-        const refreshes: Array<Promise<void>> = [];
-        if (plugin.channels[changedChannelId]?.loaded) {
-            refreshes.push(loadChannel(dispatch, client, changedChannelId, plugin.showCompleted));
-        }
-        if (plugin.assigned.loaded) {
-            refreshes.push(loadAssigned(dispatch, client, false));
-        }
-        await Promise.all(refreshes);
+        const root = store.getState();
+        await Promise.all([
+            refreshChannelIfShown(dispatch, client, root, changedChannelId),
+            refreshAssignedIfShown(dispatch, client, root),
+        ]);
     };
     // Show the server's answer at once, then refetch: the change may also have completed or
     // reopened parents, which only the full list carries.
     const applyAndRefresh = async (updated: Todo) => {
-        dispatch(todoUpserted(updated, plugin.showCompleted));
+        dispatch(todoUpserted(updated, selectPluginState(store.getState()).showCompleted));
         await refreshAfterMutation(updated.channel_id);
     };
     const onToggle = async (todo: Todo) => {
@@ -147,10 +146,18 @@ export function SidebarRight(): React.ReactElement {
     // remount); changing only the parent keeps what was typed.
     const addFormKey = `${plugin.addForm.post_id}\n${plugin.addForm.prefillMessage}`;
     const sharedItemProps = {siteURL, locale, users, t, onToggle, onEdit, onAssign, onDelete};
+    // Dismissing an error is the retry: a list that never loaded is requested again. (The
+    // assigned list's effect does that by itself once its error is cleared.)
+    const dismissAndRetry = (target: string) => {
+        dispatch(dismissError(target));
+        if (target === channelId && !list?.loaded) {
+            void loadChannel(dispatch, client, channelId, plugin.showCompleted);
+        }
+    };
     const renderError = (error: string, target: string) => error && (
         <div className='shared-todo-error' role='alert'>
             <span>{error}</span>
-            <button type='button' onClick={() => dispatch(dismissError(target))}>{t('dismiss')}</button>
+            <button type='button' onClick={() => dismissAndRetry(target)}>{t('dismiss')}</button>
         </div>
     );
     const renderTreeNode = (node: TodoTreeNode): React.ReactNode => {

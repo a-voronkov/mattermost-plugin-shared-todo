@@ -2,6 +2,8 @@ import type {Dispatch} from 'redux';
 
 import {assignedFailed, assignedReceived, assignedRequested, channelFailed, channelReceived, channelRequested, usersReceived, type PluginAction} from './actions';
 import {ApiClient} from './client';
+import {selectPluginState} from './selectors';
+import type {RootState} from './types';
 
 const errorText = (error: unknown): string => error instanceof Error ? error.message : String(error);
 
@@ -45,6 +47,22 @@ export async function loadAssigned(dispatch: Dispatch<PluginAction>, client: Api
             dispatch(assignedFailed(errorText(error)));
         }
     }
+}
+
+// A view counts as shown once its first request has started, not only once it has loaded:
+// a change announced while that request is in flight may not be in its answer, and the newer
+// request supersedes it.
+const isShown = (view: {loaded: boolean; loading: boolean} | undefined): boolean => Boolean(view && (view.loaded || view.loading));
+
+// The refresh helpers read the store when called, never a snapshot taken before an await, so
+// a preference changed meanwhile (e.g. Show completed) is the one used.
+export function refreshChannelIfShown(dispatch: Dispatch<PluginAction>, client: ApiClient, root: RootState, channelId: string): Promise<void> {
+    const plugin = selectPluginState(root);
+    return isShown(plugin.channels[channelId]) ? loadChannel(dispatch, client, channelId, plugin.showCompleted) : Promise.resolve();
+}
+
+export function refreshAssignedIfShown(dispatch: Dispatch<PluginAction>, client: ApiClient, root: RootState): Promise<void> {
+    return isShown(selectPluginState(root).assigned) ? loadAssigned(dispatch, client, false) : Promise.resolve();
 }
 
 export async function loadUsers(dispatch: Dispatch<PluginAction>, client: ApiClient, ids: string[]): Promise<void> {

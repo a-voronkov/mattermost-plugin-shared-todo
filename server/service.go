@@ -266,6 +266,18 @@ func (c *change) ancestorAssignees() []string {
 	return ids
 }
 
+// reparentedAssignees returns the assignees of every todo whose parent the update changed:
+// the moved todo, but also the subtasks a deleted parent handed up to its own parent.
+func (c *change) reparentedAssignees() []string {
+	var ids []string
+	for _, t := range c.list.Todos {
+		if b, ok := c.before[t.ID]; ok && b.ParentID != t.ParentID {
+			ids = append(ids, t.AssigneeID)
+		}
+	}
+	return ids
+}
+
 // statusFlips returns the todos whose status the update changed, in their new state.
 func (c *change) statusFlips() []*Todo {
 	var flipped []*Todo
@@ -342,6 +354,7 @@ func (s *Service) afterChange(actorID string, channel *model.Channel, ch *change
 		assignees = append(assignees, ch.primary.AssigneeID)
 	}
 	assignees = append(assignees, ch.ancestorAssignees()...)
+	assignees = append(assignees, ch.reparentedAssignees()...)
 	s.publishChannelChanged(channel.Id)
 	s.publishAssignedChanged(assignees...)
 }

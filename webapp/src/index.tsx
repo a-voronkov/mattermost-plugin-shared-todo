@@ -4,11 +4,11 @@ import type {Dispatch} from 'redux';
 import {openAddForm, type PluginAction} from './actions';
 import {ApiClient} from './client';
 import {SidebarRight} from './components/SidebarRight';
-import {loadAssigned, loadChannel} from './data';
+import {loadAssigned, refreshAssignedIfShown, refreshChannelIfShown} from './data';
 import {getTranslator} from './i18n';
 import {pluginId} from './manifest';
 import reducer from './reducer';
-import {selectPluginState, siteURLPath} from './selectors';
+import {siteURLPath} from './selectors';
 import type {PluginStore, Registry, RootState} from './types';
 
 import './styles.scss';
@@ -58,18 +58,17 @@ export default class SharedTodoPlugin {
 
         const dispatch = store.dispatch as unknown as Dispatch<PluginAction>;
         const clientFor = (root: RootState) => new ApiClient(root.entities.general.config.SiteURL ?? '');
+        // Loading views count as shown: an event that arrives during a view's first request
+        // may describe a change that request's answer does not have yet.
         const refreshChannel = (channelId: string) => {
             const root = store.getState();
-            const plugin = selectPluginState(root);
-            if (channelId === root.entities.channels.currentChannelId && plugin.channels[channelId]?.loaded) {
-                void loadChannel(dispatch, clientFor(root), channelId, plugin.showCompleted);
+            if (channelId === root.entities.channels.currentChannelId) {
+                void refreshChannelIfShown(dispatch, clientFor(root), root, channelId);
             }
         };
         const refreshAssigned = () => {
             const root = store.getState();
-            if (selectPluginState(root).assigned.loaded) {
-                void loadAssigned(dispatch, clientFor(root), false);
-            }
+            void refreshAssignedIfShown(dispatch, clientFor(root), root);
         };
 
         registry.registerWebSocketEventHandler?.(`custom_${pluginId}_todos_changed`, (event) => {
