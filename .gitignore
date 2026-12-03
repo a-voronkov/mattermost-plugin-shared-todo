@@ -32,3 +32,12 @@ go.work.sum
 # Editor/IDE
 # .idea/
 # .vscode/
+
+# Build output
+/dist/
+server/dist/
+webapp/dist/
+webapp/dist-*/
+webapp/node_modules/
+webapp/junit.xml
+webapp/coverage/

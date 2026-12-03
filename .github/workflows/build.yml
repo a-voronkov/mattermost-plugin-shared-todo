@@ -1,0 +1,68 @@
+name: build
+
+# Builds both plugin bundles (Mattermost 12+ and Mattermost 11) and uploads them as one artifact.
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: Version to stamp into the bundles; defaults to plugin.json's.
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: webapp/.nvmrc
+          cache: npm
+          cache-dependency-path: webapp/package-lock.json
+
+      - name: Build server
+        run: |
+          mkdir -p server/dist
+          for platform in linux-amd64 linux-arm64 darwin-amd64 darwin-arm64 windows-amd64; do
+            os="${platform%-*}"; arch="${platform#*-}"; ext=""
+            [ "$os" = windows ] && ext=".exe"
+            CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags "-s -w" \
+              -o "server/dist/plugin-$platform$ext" ./server
+          done
+
+      - name: Build webapp for both targets
+        working-directory: webapp
+        run: |
+          npm ci
+          for target in mm11 mm12; do
+            MM_TARGET="$target" npm run build
+            rm -rf "dist-$target"
+            mv dist "dist-$target"
+          done
+
+      - name: Check the bundles use the right JSX runtime
+        working-directory: webapp
+        run: |
+          if grep -q 'ReactJSXRuntime' dist-mm11/main.js; then
+            echo "mm11 bundle references ReactJSXRuntime, which Mattermost 11 does not provide"; exit 1
+          fi
+          grep -q 'ReactJSXRuntime' dist-mm12/main.js || { echo "mm12 bundle does not use the host JSX runtime"; exit 1; }
+
+      - name: Bundle
+        run: |
+          chmod +x build/bundle.sh
+          build/bundle.sh mm12 "${{ inputs.version }}"
+          build/bundle.sh mm11 "${{ inputs.version }}"
+          ls -l dist/*.tar.gz
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plugin-bundles
+          path: dist/*.tar.gz
+          if-no-files-found: error
