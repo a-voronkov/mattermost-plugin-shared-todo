@@ -102,7 +102,15 @@ Todos of a channel form trees through `parent_id`:
   (oldest closed are pruned). Updated with `KVCompareAndSet` and retries, at most 4 MiB.
 - `asg_<userID>` — JSON `{"rev": n, "refs": [{"channel_id","todo_id"}…]}`, an index of the
   active todos assigned to the user, for "Assigned to me" and the daily summary. Readers
-  resolve each ref against `ch_<channelID>` and drop stale ones.
+  resolve each ref against `ch_<channelID>` and drop stale ones. On each channel list load,
+  the viewer's index for that channel is reconciled against its authoritative list: missing
+  refs from failed mutation-side syncs are restored, stale/duplicate refs removed, and other
+  channels and users left untouched. This costs one extra KV read on the healthy path and
+  writes only when refs differ (CAS with fresh index and channel reads on retry). A repair
+  notifies the viewer's "Assigned to me" view; it sends no DMs or todo-change events. A repair
+  failure is logged but does not fail the channel list; the next load retries. There is no
+  process-local repair queue to lose on restart. Until the affected user loads that channel,
+  a missing ref can still be absent from "Assigned to me" and the daily summary.
 - `hist_<todoID>` — JSON `{"channel_id", "entries": [HistoryEntry…]}`, at most 200 entries
   (oldest dropped). It expires 30 days after the todo is deleted or pruned.
 - `idem_<hash>` — the state of an `Idempotency-Key` (see below), expires after 24 hours.

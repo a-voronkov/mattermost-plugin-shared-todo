@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"strconv"
 	"time"
 
@@ -250,6 +251,64 @@ func (s *Store) SyncAssignments(userID, channelID string, todoIDs ...string) err
 		}
 	}
 	return errStoreContention
+}
+
+// ReconcileChannelAssignments repairs the viewer's entire index for one channel, including
+// refs that a failed SyncAssignments never added. It returns the authoritative channel list
+// used for the repair so List need not read it a second time. Other channels are untouched.
+//
+// Read the index before the channel inside every CAS attempt, as in SyncAssignments. A lost
+// race must reload both, never reuse an old channel snapshot. Unlike mutation-side syncs,
+// an already-correct read-side repair does not write a revision or emit any side effects.
+// This is an eventual repair: another failed sync racing this read is healed on the next
+// channel list load. No extra repair keys, process-local queues or background jobs are needed.
+func (s *Store) ReconcileChannelAssignments(userID, channelID string) (*ChannelTodos, bool, error) {
+	for i := 0; i < storeRetries; i++ {
+		contentionPause(i)
+		index, raw, err := s.getAssignmentIndex(userID)
+		if err != nil {
+			return nil, false, err
+		}
+		list, err := s.GetChannelTodos(channelID)
+		if err != nil {
+			return nil, false, err
+		}
+
+		want := map[string]bool{}
+		for _, todo := range list.Todos {
+			if todo.IsOpen() && todo.AssigneeID == userID {
+				want[todo.ID] = true
+			}
+		}
+		updated := make([]AssignmentRef, 0, len(index.Refs)+len(want))
+		present := map[string]bool{}
+		for _, ref := range index.Refs {
+			if ref.ChannelID == channelID {
+				if !want[ref.TodoID] || present[ref.TodoID] {
+					continue
+				}
+				present[ref.TodoID] = true
+			}
+			updated = append(updated, ref)
+		}
+		for _, todo := range list.Todos {
+			if want[todo.ID] && !present[todo.ID] {
+				present[todo.ID] = true
+				updated = append(updated, AssignmentRef{ChannelID: channelID, TodoID: todo.ID})
+			}
+		}
+		if slices.Equal(index.Refs, updated) {
+			return list, false, nil
+		}
+		ok, err := s.putAssignmentIndex(userID, index, raw, updated)
+		if err != nil {
+			return nil, false, err
+		}
+		if ok {
+			return list, true, nil
+		}
+	}
+	return nil, false, errStoreContention
 }
 
 // RemoveAssignments removes the given todos of one channel from the user's index.
