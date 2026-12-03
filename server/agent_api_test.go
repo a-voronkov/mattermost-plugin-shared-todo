@@ -506,7 +506,7 @@ func TestIdempotency(t *testing.T) {
 	// A claim whose request is still running answers in_progress, until its lease ends.
 	key := idempotencyKeyPrefix + hash(f.alice.Id, http.MethodPost, "/api/v1/channels/"+f.town.Id+"/batch", "k3")[:40]
 	pending, _ := json.Marshal(&idemRecord{State: idemPending, Fingerprint: hash("", body), LeaseUntil: clock + 1000})
-	require.NoError(t, f.api.KVSet(key, pending))
+	require.Nil(t, f.api.KVSet(key, pending)) // *model.AppError: a typed nil is not a nil error
 	busy := do("k3", body)
 	assert.Equal(t, http.StatusConflict, busy.Code)
 	assert.Contains(t, busy.Body.String(), codeInProgress)
