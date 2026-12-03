@@ -71,9 +71,10 @@ func (s *Store) getChannelTodos(channelID string) (*ChannelTodos, []byte, error)
 	return list, raw, nil
 }
 
-// UpdateChannelTodos applies fn to the channel's list and stores the result atomically,
-// retrying on concurrent modification. fn may be called more than once and must not have
-// side effects outside the list. If fn returns an error nothing is stored.
+// UpdateChannelTodos applies fn to the channel's list and stores the result atomically as the
+// list's next revision, retrying on concurrent modification. fn may be called more than once
+// and must not have side effects outside the list. If fn returns an error nothing is stored,
+// and the list fn last worked on is returned with it.
 func (s *Store) UpdateChannelTodos(channelID string, fn func(*ChannelTodos) error) (*ChannelTodos, error) {
 	for i := 0; i < storeRetries; i++ {
 		list, raw, err := s.getChannelTodos(channelID)
@@ -81,8 +82,9 @@ func (s *Store) UpdateChannelTodos(channelID string, fn func(*ChannelTodos) erro
 			return nil, err
 		}
 		if err = fn(list); err != nil {
-			return nil, err
+			return list, err
 		}
+		list.Rev++
 		updated, err := json.Marshal(list)
 		if err != nil {
 			return nil, errors.Wrap(err, "failed to encode channel todos")

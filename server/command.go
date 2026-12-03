@@ -146,15 +146,29 @@ func (c *commandRunner) list(includeDone bool) string {
 	var open, done []string
 	for _, t := range resp.Todos {
 		if t.IsOpen() {
-			line := shortLine(t.Message)
+			var notes []string
+			switch t.Status {
+			case StatusInProgress:
+				notes = append(notes, c.t("cmd.list.in_progress"))
+			case StatusBlocked:
+				notes = append(notes, c.t("cmd.list.blocked", "reason", shortLine(t.BlockedReason)))
+			}
 			if t.AssigneeID != "" {
-				line += " (" + c.t("cmd.list.assignee", "user", c.username(t.AssigneeID)) + ")"
+				notes = append(notes, c.t("cmd.list.assignee", "user", c.username(t.AssigneeID)))
+			}
+			line := shortLine(t.Message)
+			if len(notes) > 0 {
+				line += " (" + strings.Join(notes, "; ") + ")"
 			}
 			open = append(open, line)
 		} else {
 			line := "~~" + shortLine(t.Message) + "~~"
+			key := "cmd.list.completed"
+			if t.Status == StatusCancelled {
+				key = "cmd.list.cancelled"
+			}
 			if t.CompletedBy != "" {
-				line += " (" + c.t("cmd.list.completed", "user", c.username(t.CompletedBy)) + ")"
+				line += " (" + c.t(key, "user", c.username(t.CompletedBy)) + ")"
 			}
 			done = append(done, line)
 		}

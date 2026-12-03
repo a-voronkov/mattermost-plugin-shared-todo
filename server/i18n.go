@@ -12,22 +12,36 @@ var translations = map[string]map[string]string{
 		"where.dm":      "in your direct messages",
 		"where.gm":      "in a group message",
 
-		"dm.assigned":   "@{actor} assigned you a todo {where}:\n{todo}",
-		"dm.unassigned": "@{actor} took a todo off you {where}:\n{todo}",
-		"dm.completed":  "@{actor} completed a todo you created {where}:\n{todo}",
+		"dm.assigned":        "@{actor} assigned you a todo {where}:\n{todo}",
+		"dm.assigned.many":   "@{actor} assigned you {count} todos {where}:\n{todo}",
+		"dm.unassigned":      "@{actor} took a todo off you {where}:\n{todo}",
+		"dm.unassigned.many": "@{actor} took {count} todos off you {where}:\n{todo}",
+		"dm.completed":       "@{actor} completed a todo you created {where}:\n{todo}",
+		"dm.completed.many":  "@{actor} completed {count} todos you created {where}:\n{todo}",
+		"dm.cancelled":       "@{actor} cancelled a todo you created {where}:\n{todo}",
+		"dm.cancelled.many":  "@{actor} cancelled {count} todos you created {where}:\n{todo}",
+		"dm.blocked":         "@{actor} marked a todo you created as blocked {where}:\n{todo}",
+		"dm.blocked.many":    "@{actor} marked {count} todos you created as blocked {where}:\n{todo}",
 
-		"thread.created":   "@{actor} added a todo from this thread:\n{todo}",
-		"thread.completed": "@{actor} completed a todo from this thread:\n{todo}",
-		"thread.reopened":  "@{actor} reopened a todo from this thread:\n{todo}",
-		"thread.deleted":   "@{actor} deleted a todo from this thread:\n{todo}",
+		"thread.created":        "@{actor} added a todo from this thread:\n{todo}",
+		"thread.created.many":   "@{actor} added {count} todos from this thread:\n{todo}",
+		"thread.completed":      "@{actor} completed a todo from this thread:\n{todo}",
+		"thread.completed.many": "@{actor} completed {count} todos from this thread:\n{todo}",
+		"thread.cancelled":      "@{actor} cancelled a todo from this thread:\n{todo}",
+		"thread.cancelled.many": "@{actor} cancelled {count} todos from this thread:\n{todo}",
+		"thread.reopened":       "@{actor} reopened a todo from this thread:\n{todo}",
+		"thread.reopened.many":  "@{actor} reopened {count} todos from this thread:\n{todo}",
+		"thread.deleted":        "@{actor} deleted a todo from this thread:\n{todo}",
+		"thread.deleted.many":   "@{actor} deleted {count} todos from this thread:\n{todo}",
 
-		"permalink": "Permalink",
+		"blocked.reason": "_Blocked: {reason}_",
+		"permalink":      "Permalink",
 
 		"summary.header": "Daily summary. Your open todos:",
 
 		"cmd.help": "Shared todo list of this channel.\n\n" +
 			"* `/todo` or `/todo list`: open todos of this channel\n" +
-			"* `/todo list all`: open and completed todos\n" +
+			"* `/todo list all`: open and closed (done or cancelled) todos\n" +
 			"* `/todo add [@user] <message>`: add a todo, optionally assigned to a member of the channel\n" +
 			"* `/todo mine`: open todos assigned to you in all channels\n" +
 			"* `/todo settings summary on|off`: daily summary of your assigned todos\n" +
@@ -35,9 +49,12 @@ var translations = map[string]map[string]string{
 			"The list is also in the right-hand sidebar: use the Todos button in the channel header.",
 		"cmd.list.header":      "Open todos of this channel:",
 		"cmd.list.empty":       "This channel has no open todos.",
-		"cmd.list.done":        "Completed:",
+		"cmd.list.done":        "Closed:",
 		"cmd.list.assignee":    "assigned to @{user}",
 		"cmd.list.completed":   "completed by @{user}",
+		"cmd.list.cancelled":   "cancelled by @{user}",
+		"cmd.list.in_progress": "in progress",
+		"cmd.list.blocked":     "blocked: {reason}",
 		"cmd.add.usage":        "Write the todo after `/todo add`, for example: `/todo add @alice Prepare the release notes`.",
 		"cmd.add.done":         "Todo added.",
 		"cmd.add.unknown_user": "There is no user @{user}, so the todo was not added. To assign it, use an existing username; to start a todo with \"@\", write `\\@` instead.",
@@ -57,22 +74,36 @@ var translations = map[string]map[string]string{
 		"where.dm":      "в личной переписке",
 		"where.gm":      "в групповой переписке",
 
-		"dm.assigned":   "@{actor} назначил(а) вам задачу {where}:\n{todo}",
-		"dm.unassigned": "@{actor} снял(а) с вас задачу {where}:\n{todo}",
-		"dm.completed":  "@{actor} выполнил(а) созданную вами задачу {where}:\n{todo}",
+		"dm.assigned":        "@{actor} назначил(а) вам задачу {where}:\n{todo}",
+		"dm.assigned.many":   "@{actor} назначил(а) вам задачи ({count}) {where}:\n{todo}",
+		"dm.unassigned":      "@{actor} снял(а) с вас задачу {where}:\n{todo}",
+		"dm.unassigned.many": "@{actor} снял(а) с вас задачи ({count}) {where}:\n{todo}",
+		"dm.completed":       "@{actor} выполнил(а) созданную вами задачу {where}:\n{todo}",
+		"dm.completed.many":  "@{actor} выполнил(а) созданные вами задачи ({count}) {where}:\n{todo}",
+		"dm.cancelled":       "@{actor} отменил(а) созданную вами задачу {where}:\n{todo}",
+		"dm.cancelled.many":  "@{actor} отменил(а) созданные вами задачи ({count}) {where}:\n{todo}",
+		"dm.blocked":         "@{actor} отметил(а) созданную вами задачу как заблокированную {where}:\n{todo}",
+		"dm.blocked.many":    "@{actor} отметил(а) созданные вами задачи ({count}) как заблокированные {where}:\n{todo}",
 
-		"thread.created":   "@{actor} добавил(а) задачу из этого обсуждения:\n{todo}",
-		"thread.completed": "@{actor} выполнил(а) задачу из этого обсуждения:\n{todo}",
-		"thread.reopened":  "@{actor} снова открыл(а) задачу из этого обсуждения:\n{todo}",
-		"thread.deleted":   "@{actor} удалил(а) задачу из этого обсуждения:\n{todo}",
+		"thread.created":        "@{actor} добавил(а) задачу из этого обсуждения:\n{todo}",
+		"thread.created.many":   "@{actor} добавил(а) задачи ({count}) из этого обсуждения:\n{todo}",
+		"thread.completed":      "@{actor} выполнил(а) задачу из этого обсуждения:\n{todo}",
+		"thread.completed.many": "@{actor} выполнил(а) задачи ({count}) из этого обсуждения:\n{todo}",
+		"thread.cancelled":      "@{actor} отменил(а) задачу из этого обсуждения:\n{todo}",
+		"thread.cancelled.many": "@{actor} отменил(а) задачи ({count}) из этого обсуждения:\n{todo}",
+		"thread.reopened":       "@{actor} снова открыл(а) задачу из этого обсуждения:\n{todo}",
+		"thread.reopened.many":  "@{actor} снова открыл(а) задачи ({count}) из этого обсуждения:\n{todo}",
+		"thread.deleted":        "@{actor} удалил(а) задачу из этого обсуждения:\n{todo}",
+		"thread.deleted.many":   "@{actor} удалил(а) задачи ({count}) из этого обсуждения:\n{todo}",
 
-		"permalink": "Ссылка на сообщение",
+		"blocked.reason": "_Заблокировано: {reason}_",
+		"permalink":      "Ссылка на сообщение",
 
 		"summary.header": "Ежедневная сводка. Ваши открытые задачи:",
 
 		"cmd.help": "Общий список задач этого канала.\n\n" +
 			"* `/todo` или `/todo list`: открытые задачи канала\n" +
-			"* `/todo list all`: открытые и выполненные задачи\n" +
+			"* `/todo list all`: открытые и закрытые (выполненные или отменённые) задачи\n" +
 			"* `/todo add [@user] <текст>`: добавить задачу, при желании сразу назначив её участнику канала\n" +
 			"* `/todo mine`: открытые задачи, назначенные вам, во всех каналах\n" +
 			"* `/todo settings summary on|off`: ежедневная сводка назначенных вам задач\n" +
@@ -80,9 +111,12 @@ var translations = map[string]map[string]string{
 			"Список также открывается в правой панели: кнопка «Задачи» в заголовке канала.",
 		"cmd.list.header":      "Открытые задачи канала:",
 		"cmd.list.empty":       "В этом канале нет открытых задач.",
-		"cmd.list.done":        "Выполненные:",
+		"cmd.list.done":        "Закрытые:",
 		"cmd.list.assignee":    "исполнитель @{user}",
 		"cmd.list.completed":   "выполнил(а) @{user}",
+		"cmd.list.cancelled":   "отменил(а) @{user}",
+		"cmd.list.in_progress": "в работе",
+		"cmd.list.blocked":     "заблокировано: {reason}",
 		"cmd.add.usage":        "Напишите задачу после `/todo add`, например: `/todo add @alice Подготовить описание релиза`.",
 		"cmd.add.done":         "Задача добавлена.",
 		"cmd.add.unknown_user": "Пользователя @{user} нет, поэтому задача не добавлена. Чтобы назначить задачу, укажите существующее имя пользователя; чтобы начать текст задачи с «@», напишите `\\@`.",

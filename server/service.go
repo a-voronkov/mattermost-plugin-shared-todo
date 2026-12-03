@@ -21,21 +21,25 @@ const (
 // TodoView is a todo as returned to one user.
 type TodoView struct {
 	*Todo
-	CanDelete        bool `json:"can_delete"`
-	SubtaskCount     int  `json:"subtask_count"`
-	SubtaskDoneCount int  `json:"subtask_done_count"`
+	CanDelete bool `json:"can_delete"`
+	// SubtaskCount and SubtaskDoneCount are the todo's direct subtasks that are not cancelled,
+	// and of those the done ones.
+	SubtaskCount     int `json:"subtask_count"`
+	SubtaskDoneCount int `json:"subtask_done_count"`
 }
 
-// ListResponse is a channel's list as returned to one user.
+// ListResponse is a channel's list, or part of it, as returned to one user.
 type ListResponse struct {
-	ChannelID string      `json:"channel_id"`
+	ChannelID string `json:"channel_id"`
+	// Revision is the channel's list revision: it grows with every change of the list.
+	Revision  int64       `json:"revision"`
 	Todos     []*TodoView `json:"todos"`
-	OpenCount int         `json:"open_count"`
-	DoneCount int         `json:"done_count"`
+	OpenCount int         `json:"open_count"` // active todos of the channel
+	DoneCount int         `json:"done_count"` // closed (done or cancelled) todos of the channel
 	CanWrite  bool        `json:"can_write"`
 }
 
-// AssignedTodo is an open todo assigned to the requesting user, with where it lives.
+// AssignedTodo is an active todo assigned to the requesting user, with where it lives.
 type AssignedTodo struct {
 	*TodoView
 	ChannelDisplayName string `json:"channel_display_name"`
@@ -54,6 +58,7 @@ type Member struct {
 	FirstName string `json:"first_name"`
 	LastName  string `json:"last_name"`
 	Nickname  string `json:"nickname"`
+	IsBot     bool   `json:"is_bot,omitempty"`
 }
 
 // CreateRequest is the input of Service.Create.
@@ -64,13 +69,21 @@ type CreateRequest struct {
 	ParentID      string `json:"parent_id"`
 	PostID        string `json:"post_id"`
 	ReplyToThread bool   `json:"reply_to_thread"`
+	AutoComplete  bool   `json:"auto_complete"`
+	Status        string `json:"status"`
+	BlockedReason string `json:"blocked_reason"`
+	Result        string `json:"result"`
+	ExternalRef   string `json:"external_ref"`
 }
 
 // UpdateRequest is the input of Service.Update; nil fields stay unchanged.
 type UpdateRequest struct {
-	Message      *string `json:"message"`
-	Description  *string `json:"description"`
-	AutoComplete *bool   `json:"auto_complete"`
+	Message          *string `json:"message"`
+	Description      *string `json:"description"`
+	AutoComplete     *bool   `json:"auto_complete"`
+	Result           *string `json:"result"`
+	ExternalRef      *string `json:"external_ref"`
+	ExpectedRevision *int64  `json:"expected_revision"`
 }
 
 // Service implements the todo operations with their permission checks and side effects.
@@ -153,6 +166,12 @@ func (s *Service) writableChannel(userID, channelID string) (*model.Channel, err
 	return channel, nil
 }
 
+// assignable reports whether the user may be offered or given todos: active people, and bots
+// other than the plugin's own (it only sends notifications).
+func (s *Service) assignable(user *model.User) bool {
+	return user.DeleteAt == 0 && !(user.IsBot && user.Id == s.notifier.botID())
+}
+
 // checkAssignee verifies that assigneeID may be assigned todos in the channel.
 func (s *Service) checkAssignee(channel *model.Channel, assigneeID string) error {
 	if assigneeID == "" {
@@ -165,7 +184,7 @@ func (s *Service) checkAssignee(channel *model.Channel, assigneeID string) error
 	if appErr != nil {
 		return badRequest("unknown assignee")
 	}
-	if user.IsBot || user.DeleteAt != 0 {
+	if !s.assignable(user) {
 		return badRequest("this user cannot be assigned todos")
 	}
 	if _, appErr = s.api.GetChannelMember(channel.Id, assigneeID); appErr != nil {
@@ -204,12 +223,6 @@ func (v *viewer) view(todo *Todo) *TodoView {
 
 // --- events ---
 
-func (s *Service) publishChannelChanged(channelID string) {
-	s.api.PublishWebSocketEvent(WSEventTodosChanged,
-		map[string]any{"channel_id": channelID},
-		&model.WebsocketBroadcast{ChannelId: channelID})
-}
-
 func (s *Service) publishAssignedChanged(userIDs ...string) {
 	seen := map[string]bool{}
 	for _, id := range userIDs {
@@ -231,141 +244,10 @@ func (s *Service) indexSync(userID, channelID string, todoIDs ...string) {
 	}
 }
 
-// --- mutations ---
-
-// change is the outcome of one stored update of a channel's list.
-type change struct {
-	// unchanged: the request asked for the state the todo already had; nothing was stored.
-	unchanged bool
-	list      *ChannelTodos
-	before    map[string]*Todo // every todo of the list before the update
-	todoID    string           // the todo the request was about
-	primary   *Todo            // that todo after the update; nil if deleted
-}
-
-// ancestorAssignees returns the assignees of the requested todo's parents, before and after
-// the update. Any change to a todo changes its parents' subtask progress, which their
-// assignees see in "assigned to me" even when no status changed.
-func (c *change) ancestorAssignees() []string {
-	var ids []string
-	if c.todoID == "" {
-		return ids
-	}
-	if c.primary != nil {
-		for _, a := range c.list.ancestors(c.todoID) {
-			ids = append(ids, a.AssigneeID)
-		}
-	}
-	seen := map[string]bool{c.todoID: true}
-	for t := c.before[c.todoID]; t != nil && t.ParentID != "" && !seen[t.ParentID]; t = c.before[t.ParentID] {
-		seen[t.ParentID] = true
-		if parent, _ := c.list.Find(t.ParentID); parent != nil {
-			ids = append(ids, parent.AssigneeID)
-		}
-	}
-	return ids
-}
-
-// reparentedAssignees returns the assignees of every todo whose parent the update changed:
-// the moved todo, but also the subtasks a deleted parent handed up to its own parent.
-func (c *change) reparentedAssignees() []string {
-	var ids []string
-	for _, t := range c.list.Todos {
-		if b, ok := c.before[t.ID]; ok && b.ParentID != t.ParentID {
-			ids = append(ids, t.AssigneeID)
-		}
-	}
-	return ids
-}
-
-// statusFlips returns the todos whose status the update changed, in their new state.
-func (c *change) statusFlips() []*Todo {
-	var flipped []*Todo
-	for _, t := range c.list.Todos {
-		if b, ok := c.before[t.ID]; ok && b.IsOpen() != t.IsOpen() {
-			flipped = append(flipped, t)
-		}
-	}
-	return flipped
-}
-
-// errUnchanged is returned by an update function to say there is nothing to store.
-var errUnchanged = errors.New("unchanged")
-
-// update applies fn to the channel's list under the store's compare-and-set loop. todoID, if
-// set, must exist; fn receives it (nil when todoID is ""). After fn, completed todos beyond
-// the configured number are pruned, never the requested todo itself.
-func (s *Service) update(channelID, todoID string, fn func(list *ChannelTodos, todo *Todo) error) (*change, error) {
-	if todoID != "" && !model.IsValidId(todoID) {
-		return nil, notFound("todo not found")
-	}
-	maxDone := s.config().maxDoneTodos()
-	ch := &change{todoID: todoID}
-	_, err := s.store.UpdateChannelTodos(channelID, func(list *ChannelTodos) error {
-		ch.list = list
-		ch.before = make(map[string]*Todo, len(list.Todos))
-		for _, t := range list.Todos {
-			ch.before[t.ID] = t.Clone()
-		}
-		var todo *Todo
-		if todoID != "" {
-			if todo, _ = list.Find(todoID); todo == nil {
-				return notFound("todo not found")
-			}
-		}
-		if ferr := fn(list, todo); ferr != nil {
-			return ferr
-		}
-		list.PruneDone(maxDone, todoID)
-		return nil
-	})
-	if errors.Is(err, errUnchanged) {
-		ch.unchanged, err = true, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	if todoID != "" {
-		ch.primary, _ = ch.list.Find(todoID)
-	}
-	return ch, nil
-}
-
-// afterChange runs the side effects of an update: the assignment index, notifications and
-// thread replies for every todo whose status changed (the requested one and any parent that
-// auto-completed or reopened), and the WebSocket events. extraAssignees are users whose
-// "assigned to me" view changed for other reasons.
-func (s *Service) afterChange(actorID string, channel *model.Channel, ch *change, extraAssignees ...string) {
-	if ch.unchanged {
-		return
-	}
-	assignees := append([]string{}, extraAssignees...)
-	for _, t := range ch.statusFlips() {
-		assignees = append(assignees, t.AssigneeID)
-		s.indexSync(t.AssigneeID, channel.Id, t.ID)
-		if t.IsOpen() {
-			s.notifier.ThreadReply("thread.reopened", actorID, t)
-		} else {
-			s.notifier.Completed(t.CreatorID, actorID, channel, t)
-			s.notifier.ThreadReply("thread.completed", actorID, t)
-		}
-	}
-	if ch.primary != nil {
-		assignees = append(assignees, ch.primary.AssigneeID)
-	}
-	assignees = append(assignees, ch.ancestorAssignees()...)
-	assignees = append(assignees, ch.reparentedAssignees()...)
-	s.publishChannelChanged(channel.Id)
-	s.publishAssignedChanged(assignees...)
-}
-
-func (s *Service) result(userID string, channel *model.Channel, ch *change) *TodoView {
-	return s.newViewer(userID, channel, ch.list).view(ch.primary.Clone())
-}
-
 // --- operations ---
 
-// List returns the channel's todos for the user.
+// List returns the channel's todos for the user: the active ones, and with includeDone the
+// closed ones too.
 func (s *Service) List(userID, channelID string, includeDone bool) (*ListResponse, error) {
 	channel, err := s.readableChannel(userID, channelID)
 	if err != nil {
@@ -375,286 +257,104 @@ func (s *Service) List(userID, channelID string, includeDone bool) (*ListRespons
 	if err != nil {
 		return nil, err
 	}
-	v := s.newViewer(userID, channel, list)
-
-	resp := &ListResponse{ChannelID: channelID, Todos: []*TodoView{}, CanWrite: v.writer}
-	resp.OpenCount, resp.DoneCount = list.Counts()
-	for _, t := range list.Ordered(includeDone) {
-		resp.Todos = append(resp.Todos, v.view(t))
-	}
-	return resp, nil
+	return s.listResponse(userID, channel, list, list.Ordered(includeDone)), nil
 }
 
 // Create adds a todo to the channel, optionally as a subtask of another todo.
 func (s *Service) Create(userID, channelID string, req CreateRequest) (*TodoView, error) {
-	channel, err := s.writableChannel(userID, channelID)
-	if err != nil {
-		return nil, err
+	op := Operation{
+		Op:            opCreate,
+		Message:       &req.Message,
+		BlockedReason: req.BlockedReason,
+		Status:        req.Status,
+		PostID:        req.PostID,
+		ReplyToThread: req.ReplyToThread,
 	}
-	message, err := validateMessage(req.Message)
-	if err != nil {
-		return nil, err
+	if req.Description != "" {
+		op.Description = &req.Description
 	}
-	description, err := validateDescription(req.Description)
-	if err != nil {
-		return nil, err
+	if req.AssigneeID != "" {
+		op.AssigneeID = &req.AssigneeID
 	}
-	if err = s.checkAssignee(channel, req.AssigneeID); err != nil {
-		return nil, err
+	if req.ParentID != "" {
+		op.ParentID = &req.ParentID
 	}
-	if req.ParentID != "" && !model.IsValidId(req.ParentID) {
-		return nil, badRequest("the parent todo does not exist in this channel")
+	if req.AutoComplete {
+		op.AutoComplete = &req.AutoComplete
 	}
-
-	now := s.now()
-	todo := &Todo{
-		ID:          s.newID(),
-		ChannelID:   channelID,
-		ParentID:    req.ParentID,
-		Message:     message,
-		Description: description,
-		CreatorID:   userID,
-		AssigneeID:  req.AssigneeID,
-		Status:      StatusOpen,
-		CreateAt:    now,
-		UpdateAt:    now,
+	if req.Result != "" {
+		op.Result = &req.Result
 	}
-	if req.PostID != "" {
-		post, appErr := s.api.GetPost(req.PostID)
-		if appErr != nil || post.ChannelId != channelID || post.DeleteAt != 0 {
-			return nil, badRequest("the post must belong to this channel")
-		}
-		todo.PostID = post.Id
-		todo.PostPermalink = s.notifier.permalink(post.Id)
-		todo.ReplyToThread = req.ReplyToThread
+	if req.ExternalRef != "" {
+		op.ExternalRef = &req.ExternalRef
 	}
-
-	ch, err := s.update(channelID, "", func(list *ChannelTodos, _ *Todo) error {
-		if open, _ := list.Counts(); open >= MaxOpenTodosPerChannel {
-			return conflict("this channel already has too many open todos")
-		}
-		if perr := list.checkParent("", todo.ParentID); perr != nil {
-			return perr
-		}
-		list.Todos = append([]*Todo{todo.Clone()}, list.Todos...)
-		list.Reconcile(todo.ID, false, now, userID)
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	ch.todoID = todo.ID
-	ch.primary, _ = ch.list.Find(todo.ID)
-
-	s.indexSync(todo.AssigneeID, channelID, todo.ID)
-	s.afterChange(userID, channel, ch)
-	if s.config().notifyAssignee() {
-		s.notifier.Assigned(todo.AssigneeID, userID, channel, todo)
-	}
-	s.notifier.ThreadReply("thread.created", userID, todo)
-	return s.result(userID, channel, ch), nil
+	return s.single(userID, channelID, op, false)
 }
 
-// Update edits the message, description and/or AutoComplete flag of a todo.
+// Update edits the message, description, result, external reference and/or AutoComplete flag
+// of a todo.
 func (s *Service) Update(userID, channelID, todoID string, req UpdateRequest) (*TodoView, error) {
-	channel, err := s.writableChannel(userID, channelID)
-	if err != nil {
-		return nil, err
-	}
-	var message, description string
-	if req.Message != nil {
-		if message, err = validateMessage(*req.Message); err != nil {
-			return nil, err
-		}
-	}
-	if req.Description != nil {
-		if description, err = validateDescription(*req.Description); err != nil {
-			return nil, err
-		}
-	}
+	return s.single(userID, channelID, Operation{
+		Op:               opUpdate,
+		TodoID:           todoID,
+		ExpectedRevision: req.ExpectedRevision,
+		Message:          req.Message,
+		Description:      req.Description,
+		AutoComplete:     req.AutoComplete,
+		Result:           req.Result,
+		ExternalRef:      req.ExternalRef,
+	}, false)
+}
 
-	ch, err := s.update(channelID, todoID, func(list *ChannelTodos, todo *Todo) error {
-		if req.Message == nil && req.Description == nil && req.AutoComplete == nil {
-			return errUnchanged
-		}
-		now := s.now()
-		if req.Message != nil {
-			todo.Message = message
-		}
-		if req.Description != nil {
-			todo.Description = description
-		}
-		if req.AutoComplete != nil && *req.AutoComplete != todo.AutoComplete {
-			todo.AutoComplete = *req.AutoComplete
-			if !todo.AutoComplete {
-				// From now on the status is the people's call: keep it, but never reopen it automatically.
-				todo.AutoCompleted = false
-			}
-			list.Reconcile(todo.ID, true, now, userID)
-		}
-		todo.UpdateAt = now
+// The single-todo writes below take an optional expected revision: when given, the write is
+// refused with revision_mismatch unless the todo's revision is still that one.
+
+// expected returns the optional expected revision as an operation field.
+func expected(revision []int64) *int64 {
+	if len(revision) == 0 {
 		return nil
-	})
-	if err != nil {
-		return nil, err
 	}
-
-	s.afterChange(userID, channel, ch)
-	return s.result(userID, channel, ch), nil
+	r := revision[0]
+	return &r
 }
 
 // SetParent makes the todo a subtask of parentID, or a root todo when parentID is "".
-func (s *Service) SetParent(userID, channelID, todoID, parentID string) (*TodoView, error) {
-	channel, err := s.writableChannel(userID, channelID)
-	if err != nil {
-		return nil, err
-	}
-	if parentID != "" && !model.IsValidId(parentID) {
-		return nil, badRequest("the parent todo does not exist in this channel")
-	}
-
-	ch, err := s.update(channelID, todoID, func(list *ChannelTodos, todo *Todo) error {
-		if todo.ParentID == parentID {
-			return errUnchanged
-		}
-		if perr := list.checkParent(todo.ID, parentID); perr != nil {
-			return perr
-		}
-		now := s.now()
-		oldParentID := todo.ParentID
-		todo.ParentID = parentID
-		todo.UpdateAt = now
-		list.Reconcile(oldParentID, true, now, userID)
-		list.Reconcile(todo.ID, false, now, userID)
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	s.afterChange(userID, channel, ch)
-	return s.result(userID, channel, ch), nil
+func (s *Service) SetParent(userID, channelID, todoID, parentID string, expectedRevision ...int64) (*TodoView, error) {
+	return s.single(userID, channelID, Operation{Op: opSetParent, TodoID: todoID, ParentID: &parentID, ExpectedRevision: expected(expectedRevision)}, false)
 }
 
 // Assign sets or clears the assignee of a todo.
-func (s *Service) Assign(userID, channelID, todoID, assigneeID string) (*TodoView, error) {
-	channel, err := s.writableChannel(userID, channelID)
-	if err != nil {
-		return nil, err
-	}
-	if err = s.checkAssignee(channel, assigneeID); err != nil {
-		return nil, err
-	}
+func (s *Service) Assign(userID, channelID, todoID, assigneeID string, expectedRevision ...int64) (*TodoView, error) {
+	return s.single(userID, channelID, Operation{Op: opAssign, TodoID: todoID, AssigneeID: &assigneeID, ExpectedRevision: expected(expectedRevision)}, false)
+}
 
-	ch, err := s.update(channelID, todoID, func(_ *ChannelTodos, todo *Todo) error {
-		if todo.AssigneeID == assigneeID {
-			return errUnchanged
-		}
-		todo.AssigneeID = assigneeID
-		todo.UpdateAt = s.now()
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	before, after := ch.before[todoID], ch.primary
-	if before.AssigneeID != after.AssigneeID {
-		s.indexSync(before.AssigneeID, channelID, todoID)
-		s.indexSync(after.AssigneeID, channelID, todoID)
-		s.afterChange(userID, channel, ch, before.AssigneeID)
-		if s.config().notifyAssignee() && after.IsOpen() {
-			s.notifier.Unassigned(before.AssigneeID, userID, channel, after)
-			s.notifier.Assigned(after.AssigneeID, userID, channel, after)
-		}
-	}
-	return s.result(userID, channel, ch), nil
+// SetStatus moves a todo to a status; blockedReason is required for, and only for, blocked.
+// Parents with AutoComplete follow.
+func (s *Service) SetStatus(userID, channelID, todoID, status, blockedReason string, expectedRevision ...int64) (*TodoView, error) {
+	return s.single(userID, channelID, Operation{Op: opSetStatus, TodoID: todoID, Status: status, BlockedReason: blockedReason, ExpectedRevision: expected(expectedRevision)}, false)
 }
 
 // Complete marks a todo as done. Completing a done todo changes nothing. Parents with
 // AutoComplete whose subtasks are now all done complete too.
-func (s *Service) Complete(userID, channelID, todoID string) (*TodoView, error) {
-	channel, err := s.writableChannel(userID, channelID)
-	if err != nil {
-		return nil, err
-	}
-
-	ch, err := s.update(channelID, todoID, func(list *ChannelTodos, todo *Todo) error {
-		if !todo.IsOpen() {
-			return errUnchanged
-		}
-		now := s.now()
-		todo.markDone(now, userID, false)
-		list.Reconcile(todo.ID, false, now, userID)
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	s.afterChange(userID, channel, ch)
-	return s.result(userID, channel, ch), nil
+func (s *Service) Complete(userID, channelID, todoID string, expectedRevision ...int64) (*TodoView, error) {
+	return s.SetStatus(userID, channelID, todoID, StatusDone, "", expectedRevision...)
 }
 
-// Reopen marks a done todo as open again. Reopening an open todo changes nothing. Parents that
-// were auto-completed reopen too.
-func (s *Service) Reopen(userID, channelID, todoID string) (*TodoView, error) {
-	channel, err := s.writableChannel(userID, channelID)
-	if err != nil {
-		return nil, err
-	}
-
-	ch, err := s.update(channelID, todoID, func(list *ChannelTodos, todo *Todo) error {
-		if todo.IsOpen() {
-			return errUnchanged
-		}
-		if open, _ := list.Counts(); open >= MaxOpenTodosPerChannel {
-			return conflict("this channel already has too many open todos")
-		}
-		now := s.now()
-		todo.markOpen(now)
-		list.Reconcile(todo.ID, false, now, userID)
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	s.afterChange(userID, channel, ch)
-	return s.result(userID, channel, ch), nil
+// Reopen makes a closed todo open again. Reopening an active todo changes nothing. Parents
+// that were auto-completed reopen too.
+func (s *Service) Reopen(userID, channelID, todoID string, expectedRevision ...int64) (*TodoView, error) {
+	return s.single(userID, channelID, Operation{Op: opSetStatus, TodoID: todoID, Status: StatusOpen, ExpectedRevision: expected(expectedRevision)}, true)
 }
 
 // Delete removes a todo; its subtasks move up to its parent. Only its creator and moderators
 // may delete it.
-func (s *Service) Delete(userID, channelID, todoID string) error {
-	channel, err := s.writableChannel(userID, channelID)
-	if err != nil {
-		return err
-	}
-	moderator := s.isModerator(userID, channel)
-
-	ch, err := s.update(channelID, todoID, func(list *ChannelTodos, todo *Todo) error {
-		if !moderator && todo.CreatorID != userID {
-			return forbidden("only the creator of a todo or a channel admin can delete it")
-		}
-		parentID := todo.ParentID
-		_, i := list.Find(todo.ID)
-		list.Remove(i)
-		list.Reconcile(parentID, true, s.now(), userID)
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-
-	deleted := ch.before[todoID]
-	s.indexSync(deleted.AssigneeID, channelID, todoID)
-	s.afterChange(userID, channel, ch, deleted.AssigneeID)
-	s.notifier.ThreadReply("thread.deleted", userID, deleted)
-	return nil
+func (s *Service) Delete(userID, channelID, todoID string, expectedRevision ...int64) error {
+	_, err := s.single(userID, channelID, Operation{Op: opDelete, TodoID: todoID, ExpectedRevision: expected(expectedRevision)}, false)
+	return err
 }
 
-// Members returns active, non-bot channel members matching term, for the assignee picker.
+// Members returns active channel members matching term, for the assignee picker: people and
+// bots, except the plugin's own bot.
 func (s *Service) Members(userID, channelID, term string) ([]*Member, error) {
 	if _, err := s.readableChannel(userID, channelID); err != nil {
 		return nil, err
@@ -680,10 +380,10 @@ func (s *Service) Members(userID, channelID, term string) ([]*Member, error) {
 
 	members := []*Member{}
 	for _, u := range users {
-		if u.IsBot || u.DeleteAt != 0 {
+		if !s.assignable(u) {
 			continue
 		}
-		m := &Member{ID: u.Id, Username: u.Username, Nickname: u.Nickname}
+		m := &Member{ID: u.Id, Username: u.Username, Nickname: u.Nickname, IsBot: u.IsBot}
 		if showFullName {
 			m.FirstName, m.LastName = u.FirstName, u.LastName
 		}
@@ -695,7 +395,7 @@ func (s *Service) Members(userID, channelID, term string) ([]*Member, error) {
 	return members, nil
 }
 
-// Assigned returns the open todos assigned to the user in channels they can still read,
+// Assigned returns the active todos assigned to the user in channels they can still read,
 // newest first, and drops index entries that no longer match.
 func (s *Service) Assigned(userID string) ([]*AssignedTodo, error) {
 	refs, err := s.store.GetAssignments(userID)

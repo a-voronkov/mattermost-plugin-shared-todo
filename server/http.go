@@ -18,22 +18,33 @@ type httpAPI struct {
 	api      MattermostAPI
 	service  *Service
 	reminder *Reminder
+	idem     *idempotency
 }
 
 func newRouter(api MattermostAPI, service *Service, store *Store, notifier *Notifier) *mux.Router {
-	h := &httpAPI{api: api, service: service, reminder: NewReminder(api, store, notifier, service)}
+	h := &httpAPI{
+		api:      api,
+		service:  service,
+		reminder: NewReminder(api, store, notifier, service),
+		idem:     &idempotency{api: api, now: func() int64 { return service.now() }},
+	}
 
 	root := mux.NewRouter()
 	root.Use(h.withRecovery)
 	r := root.PathPrefix("/api/v1").Subrouter()
 	r.Use(h.withAuth)
+	r.Use(h.withIdempotency)
 
 	r.HandleFunc("/channels/{channel_id}/todos", h.list).Methods(http.MethodGet)
 	r.HandleFunc("/channels/{channel_id}/todos", h.create).Methods(http.MethodPost)
+	r.HandleFunc("/channels/{channel_id}/batch", h.batch).Methods(http.MethodPost)
 	r.HandleFunc("/channels/{channel_id}/todos/{todo_id}", h.update).Methods(http.MethodPatch)
 	r.HandleFunc("/channels/{channel_id}/todos/{todo_id}", h.delete).Methods(http.MethodDelete)
+	r.HandleFunc("/channels/{channel_id}/todos/{todo_id}/tree", h.tree).Methods(http.MethodGet)
+	r.HandleFunc("/channels/{channel_id}/todos/{todo_id}/history", h.history).Methods(http.MethodGet)
 	r.HandleFunc("/channels/{channel_id}/todos/{todo_id}/assign", h.assign).Methods(http.MethodPost)
 	r.HandleFunc("/channels/{channel_id}/todos/{todo_id}/parent", h.setParent).Methods(http.MethodPost)
+	r.HandleFunc("/channels/{channel_id}/todos/{todo_id}/status", h.setStatus).Methods(http.MethodPost)
 	r.HandleFunc("/channels/{channel_id}/todos/{todo_id}/complete", h.complete).Methods(http.MethodPost)
 	r.HandleFunc("/channels/{channel_id}/todos/{todo_id}/reopen", h.reopen).Methods(http.MethodPost)
 	r.HandleFunc("/channels/{channel_id}/members", h.members).Methods(http.MethodGet)
@@ -79,11 +90,28 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
 }
 
+// errorBody is the JSON of an error response.
+type errorBody struct {
+	Error     string    `json:"error"`
+	Code      string    `json:"code,omitempty"`
+	Operation *int      `json:"operation,omitempty"`
+	Todo      *TodoView `json:"todo,omitempty"`
+}
+
+func (h *httpAPI) writeAPIError(w http.ResponseWriter, ae *apiError) {
+	body := errorBody{Error: ae.Message, Code: ae.Code, Todo: ae.View}
+	if ae.Operation >= 0 {
+		op := ae.Operation
+		body.Operation = &op
+	}
+	writeJSON(w, ae.Status, body)
+}
+
 // fail writes err as a response: its own status and message for an apiError, and a generic
 // message (with the details logged) for anything else.
 func (h *httpAPI) fail(w http.ResponseWriter, r *http.Request, err error) {
 	if ae, ok := asAPIError(err); ok {
-		writeError(w, ae.Status, ae.Message)
+		h.writeAPIError(w, ae)
 		return
 	}
 	if errors.Is(err, errStoreContention) {
@@ -102,14 +130,34 @@ func decode(r *http.Request, v any) error {
 	return nil
 }
 
-func (h *httpAPI) list(w http.ResponseWriter, r *http.Request) {
-	includeDone, _ := strconv.ParseBool(r.URL.Query().Get("include_done"))
-	resp, err := h.service.List(userID(r), mux.Vars(r)["channel_id"], includeDone)
+// revisions turns an optional expected_revision into the optional argument of the service.
+func revisions(expected *int64) []int64 {
+	if expected == nil {
+		return nil
+	}
+	return []int64{*expected}
+}
+
+// respond writes v with status, or the error.
+func (h *httpAPI) respond(w http.ResponseWriter, r *http.Request, status int, v any, err error) {
 	if err != nil {
 		h.fail(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, resp)
+	writeJSON(w, status, v)
+}
+
+func (h *httpAPI) list(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	channelID := mux.Vars(r)["channel_id"]
+	if q.Has("external_ref") || q.Has("post_id") {
+		resp, err := h.service.Find(userID(r), channelID, q.Get("external_ref"), q.Get("post_id"))
+		h.respond(w, r, http.StatusOK, resp, err)
+		return
+	}
+	includeDone, _ := strconv.ParseBool(q.Get("include_done"))
+	resp, err := h.service.List(userID(r), channelID, includeDone)
+	h.respond(w, r, http.StatusOK, resp, err)
 }
 
 func (h *httpAPI) create(w http.ResponseWriter, r *http.Request) {
@@ -119,11 +167,19 @@ func (h *httpAPI) create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	todo, err := h.service.Create(userID(r), mux.Vars(r)["channel_id"], req)
-	if err != nil {
+	h.respond(w, r, http.StatusCreated, todo, err)
+}
+
+func (h *httpAPI) batch(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Operations []Operation `json:"operations"`
+	}
+	if err := decode(r, &req); err != nil {
 		h.fail(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, todo)
+	resp, err := h.service.Batch(userID(r), mux.Vars(r)["channel_id"], req.Operations)
+	h.respond(w, r, http.StatusOK, resp, err)
 }
 
 func (h *httpAPI) update(w http.ResponseWriter, r *http.Request) {
@@ -134,17 +190,14 @@ func (h *httpAPI) update(w http.ResponseWriter, r *http.Request) {
 	}
 	vars := mux.Vars(r)
 	todo, err := h.service.Update(userID(r), vars["channel_id"], vars["todo_id"], req)
-	if err != nil {
-		h.fail(w, r, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, todo)
+	h.respond(w, r, http.StatusOK, todo, err)
 }
 
 func (h *httpAPI) assign(w http.ResponseWriter, r *http.Request) {
 	// A pointer, so that a body without the field is an error rather than an unassignment.
 	var req struct {
-		AssigneeID *string `json:"assignee_id"`
+		AssigneeID       *string `json:"assignee_id"`
+		ExpectedRevision *int64  `json:"expected_revision"`
 	}
 	if err := decode(r, &req); err != nil {
 		h.fail(w, r, err)
@@ -155,18 +208,15 @@ func (h *httpAPI) assign(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	vars := mux.Vars(r)
-	todo, err := h.service.Assign(userID(r), vars["channel_id"], vars["todo_id"], *req.AssigneeID)
-	if err != nil {
-		h.fail(w, r, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, todo)
+	todo, err := h.service.Assign(userID(r), vars["channel_id"], vars["todo_id"], *req.AssigneeID, revisions(req.ExpectedRevision)...)
+	h.respond(w, r, http.StatusOK, todo, err)
 }
 
 func (h *httpAPI) setParent(w http.ResponseWriter, r *http.Request) {
 	// A pointer, so that a body without the field is an error rather than a move to the top level.
 	var req struct {
-		ParentID *string `json:"parent_id"`
+		ParentID         *string `json:"parent_id"`
+		ExpectedRevision *int64  `json:"expected_revision"`
 	}
 	if err := decode(r, &req); err != nil {
 		h.fail(w, r, err)
@@ -177,50 +227,95 @@ func (h *httpAPI) setParent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	vars := mux.Vars(r)
-	todo, err := h.service.SetParent(userID(r), vars["channel_id"], vars["todo_id"], *req.ParentID)
-	if err != nil {
+	todo, err := h.service.SetParent(userID(r), vars["channel_id"], vars["todo_id"], *req.ParentID, revisions(req.ExpectedRevision)...)
+	h.respond(w, r, http.StatusOK, todo, err)
+}
+
+func (h *httpAPI) setStatus(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Status           string `json:"status"`
+		BlockedReason    string `json:"blocked_reason"`
+		ExpectedRevision *int64 `json:"expected_revision"`
+	}
+	if err := decode(r, &req); err != nil {
 		h.fail(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, todo)
+	if req.Status == "" {
+		h.fail(w, r, badRequest(`"status" is required`))
+		return
+	}
+	vars := mux.Vars(r)
+	todo, err := h.service.SetStatus(userID(r), vars["channel_id"], vars["todo_id"], req.Status, req.BlockedReason, revisions(req.ExpectedRevision)...)
+	h.respond(w, r, http.StatusOK, todo, err)
+}
+
+// revisionBody reads the optional {"expected_revision": n} body of complete and reopen.
+func revisionBody(r *http.Request) (*int64, error) {
+	var req struct {
+		ExpectedRevision *int64 `json:"expected_revision"`
+	}
+	if err := decode(r, &req); err != nil {
+		return nil, err
+	}
+	return req.ExpectedRevision, nil
 }
 
 func (h *httpAPI) complete(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	todo, err := h.service.Complete(userID(r), vars["channel_id"], vars["todo_id"])
+	expected, err := revisionBody(r)
 	if err != nil {
 		h.fail(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, todo)
+	vars := mux.Vars(r)
+	todo, err := h.service.Complete(userID(r), vars["channel_id"], vars["todo_id"], revisions(expected)...)
+	h.respond(w, r, http.StatusOK, todo, err)
 }
 
 func (h *httpAPI) reopen(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	todo, err := h.service.Reopen(userID(r), vars["channel_id"], vars["todo_id"])
+	expected, err := revisionBody(r)
 	if err != nil {
 		h.fail(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, todo)
+	vars := mux.Vars(r)
+	todo, err := h.service.Reopen(userID(r), vars["channel_id"], vars["todo_id"], revisions(expected)...)
+	h.respond(w, r, http.StatusOK, todo, err)
 }
 
 func (h *httpAPI) delete(w http.ResponseWriter, r *http.Request) {
+	var expected *int64
+	if raw := r.URL.Query().Get("expected_revision"); raw != "" {
+		n, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil {
+			h.fail(w, r, badRequest(`"expected_revision" must be a number`))
+			return
+		}
+		expected = &n
+	}
 	vars := mux.Vars(r)
-	if err := h.service.Delete(userID(r), vars["channel_id"], vars["todo_id"]); err != nil {
+	if err := h.service.Delete(userID(r), vars["channel_id"], vars["todo_id"], revisions(expected)...); err != nil {
 		h.fail(w, r, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
+func (h *httpAPI) tree(w http.ResponseWriter, r *http.Request) {
+	vars := mux.Vars(r)
+	resp, err := h.service.Tree(userID(r), vars["channel_id"], vars["todo_id"])
+	h.respond(w, r, http.StatusOK, resp, err)
+}
+
+func (h *httpAPI) history(w http.ResponseWriter, r *http.Request) {
+	vars := mux.Vars(r)
+	entries, err := h.service.History(userID(r), vars["channel_id"], vars["todo_id"])
+	h.respond(w, r, http.StatusOK, map[string]any{"todo_id": vars["todo_id"], "entries": entries}, err)
+}
+
 func (h *httpAPI) members(w http.ResponseWriter, r *http.Request) {
 	members, err := h.service.Members(userID(r), mux.Vars(r)["channel_id"], r.URL.Query().Get("term"))
-	if err != nil {
-		h.fail(w, r, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, members)
+	h.respond(w, r, http.StatusOK, members, err)
 }
 
 func (h *httpAPI) assigned(w http.ResponseWriter, r *http.Request) {

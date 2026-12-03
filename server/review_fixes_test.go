@@ -98,7 +98,7 @@ func TestStaleSyncCannotDropAReopenedTodo(t *testing.T) {
 	todo, err := f.svc.Create(f.alice.Id, f.town.Id, CreateRequest{Message: "x", AssigneeID: f.bob.Id})
 	require.NoError(t, err)
 	_, err = f.store.UpdateChannelTodos(f.town.Id, func(list *ChannelTodos) error {
-		list.Todos[0].markDone(f.clock, f.alice.Id, false)
+		list.Todos[0].setStatus(StatusDone, "", f.clock, f.alice.Id, false)
 		return nil
 	})
 	require.NoError(t, err)
@@ -106,7 +106,7 @@ func TestStaleSyncCannotDropAReopenedTodo(t *testing.T) {
 	f.api.beforeCAS = func(key string) {
 		require.Equal(t, assignedKey(f.bob.Id), key)
 		_, rerr := f.store.UpdateChannelTodos(f.town.Id, func(list *ChannelTodos) error {
-			list.Todos[0].markOpen(f.clock)
+			list.Todos[0].setStatus(StatusOpen, "", f.clock, f.alice.Id, false)
 			return nil
 		})
 		require.NoError(t, rerr)

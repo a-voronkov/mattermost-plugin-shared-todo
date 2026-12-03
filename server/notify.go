@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/mattermost/mattermost/server/public/model"
@@ -63,13 +64,42 @@ func noMentions(text string) string {
 // zeroWidthSpace is invisible in rendered text; written as an escape so it is visible in code.
 const zeroWidthSpace = "\u200b"
 
-// quote formats the todo as a markdown quote, with its permalink when there is one.
-func (n *Notifier) quote(locale string, todo *Todo) string {
+// quote formats the todo as a markdown quote, with its permalink when there is one, and with
+// the reason when withReason is set and the todo is blocked.
+func (n *Notifier) quote(locale string, todo *Todo, withReason bool) string {
 	lines := strings.Split(noMentions(todo.Message), "\n")
+	if withReason && todo.Status == StatusBlocked && todo.BlockedReason != "" {
+		lines = append(lines, strings.Split(tr(locale, "blocked.reason", "reason", noMentions(todo.BlockedReason)), "\n")...)
+	}
 	if todo.PostPermalink != "" {
 		lines = append(lines, fmt.Sprintf("[%s](%s)", tr(locale, "permalink"), todo.PostPermalink))
 	}
 	return "> " + strings.Join(lines, "\n> ")
+}
+
+// message fills the text of kind (a dm.* or thread.* key) about todos: the text for one todo,
+// or its ".many" variant listing them all.
+func (n *Notifier) message(locale, key, actor string, todos []*Todo, args ...string) string {
+	quotes := make([]string, len(todos))
+	for i, t := range todos {
+		quotes[i] = n.quote(locale, t, strings.HasSuffix(key, "."+noticeBlocked))
+	}
+	if len(todos) > 1 {
+		key += ".many"
+	}
+	args = append([]string{"actor", actor, "todo", strings.Join(quotes, "\n\n"), "count", strconv.Itoa(len(todos))}, args...)
+	return tr(locale, key, args...)
+}
+
+// Send delivers the notifications of one request: one direct message per recipient and kind,
+// one reply per thread and kind.
+func (n *Notifier) Send(actorID string, channel *model.Channel, notices *notices) {
+	for _, g := range notices.dms {
+		n.todoDM("dm."+g.kind, g.key, actorID, channel, g.todos)
+	}
+	for _, g := range notices.threads {
+		n.threadReply("thread."+g.kind, actorID, g.todos)
+	}
 }
 
 // where describes the channel from the point of view of a reader with the given locale.
@@ -103,43 +133,28 @@ func (n *Notifier) DM(userID, message string) {
 	}
 }
 
-// todoDM sends one of the dm.* messages about a todo to a user, in the user's language.
-func (n *Notifier) todoDM(key, recipientID, actorID string, channel *model.Channel, todo *Todo) {
-	if recipientID == "" || recipientID == actorID {
+// todoDM sends one of the dm.* messages about todos to a user, in the user's language.
+func (n *Notifier) todoDM(key, recipientID, actorID string, channel *model.Channel, todos []*Todo) {
+	if recipientID == "" || recipientID == actorID || len(todos) == 0 {
 		return
 	}
-	// The message names the channel and quotes the todo: only for people who can still read it
-	// (a creator or former assignee may have left a private channel since).
+	// The message names the channel and quotes the todos: only for people who can still read
+	// it (a creator or former assignee may have left a private channel since).
 	if !n.api.HasPermissionToChannel(recipientID, channel.Id, model.PermissionReadChannel) {
 		return
 	}
 	locale := n.locale(recipientID)
-	n.DM(recipientID, tr(locale, key,
-		"actor", n.username(actorID),
-		"where", n.where(locale, channel),
-		"todo", n.quote(locale, todo),
-	))
+	n.DM(recipientID, n.message(locale, key, n.username(actorID), todos, "where", n.where(locale, channel)))
 }
 
-// Assigned tells the assignee that actor assigned them the todo.
-func (n *Notifier) Assigned(assigneeID, actorID string, channel *model.Channel, todo *Todo) {
-	n.todoDM("dm.assigned", assigneeID, actorID, channel, todo)
-}
-
-// Unassigned tells a former assignee that actor took the todo off them.
-func (n *Notifier) Unassigned(formerID, actorID string, channel *model.Channel, todo *Todo) {
-	n.todoDM("dm.unassigned", formerID, actorID, channel, todo)
-}
-
-// Completed tells the creator that actor completed their todo.
-func (n *Notifier) Completed(creatorID, actorID string, channel *model.Channel, todo *Todo) {
-	n.todoDM("dm.completed", creatorID, actorID, channel, todo)
-}
-
-// ThreadReply posts a thread.* message in the thread of the post the todo was created from,
-// if the todo asked for it. Thread replies use the server's default language, since the
-// readers are everyone in the channel.
-func (n *Notifier) ThreadReply(key, actorID string, todo *Todo) {
+// threadReply posts a thread.* message about todos created from the same post in that post's
+// thread. Thread replies use the server's default language, since the readers are everyone in
+// the channel.
+func (n *Notifier) threadReply(key, actorID string, todos []*Todo) {
+	if len(todos) == 0 {
+		return
+	}
+	todo := todos[0]
 	if !todo.ReplyToThread || todo.PostID == "" {
 		return
 	}
@@ -163,7 +178,7 @@ func (n *Notifier) ThreadReply(key, actorID string, todo *Todo) {
 	locale := n.defaultLocale()
 	// The template writes "@{actor}"; the zero-width space keeps the actor from being mentioned
 	// about their own action.
-	message := tr(locale, key, "actor", zeroWidthSpace+n.username(actorID), "todo", n.quote(locale, todo))
+	message := n.message(locale, key, zeroWidthSpace+n.username(actorID), todos)
 	if _, appErr = n.api.CreatePost(&model.Post{UserId: botID, ChannelId: post.ChannelId, RootId: rootID, Message: message}); appErr != nil {
 		n.api.LogError("Failed to reply in a todo's thread", "post_id", todo.PostID, "err", appErr.Error())
 	}

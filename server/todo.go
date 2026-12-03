@@ -7,15 +7,27 @@ import (
 )
 
 const (
-	// StatusOpen marks a todo that still has to be done.
+	// StatusOpen marks a todo that still has to be done and nobody has started ("planned").
 	StatusOpen = "open"
+	// StatusInProgress marks a todo somebody is working on.
+	StatusInProgress = "in_progress"
+	// StatusBlocked marks a todo that cannot go on; BlockedReason says why.
+	StatusBlocked = "blocked"
 	// StatusDone marks a completed todo.
 	StatusDone = "done"
+	// StatusCancelled marks a todo that will not be done.
+	StatusCancelled = "cancelled"
 
 	// MaxMessageLength is the maximum length, in characters, of a todo's message.
 	MaxMessageLength = 4000
 	// MaxDescriptionLength is the maximum length, in characters, of a todo's description.
 	MaxDescriptionLength = 16000
+	// MaxResultLength is the maximum length, in characters, of a todo's result.
+	MaxResultLength = 4000
+	// MaxBlockedReasonLength is the maximum length, in characters, of a blocked todo's reason.
+	MaxBlockedReasonLength = 1000
+	// MaxExternalRefLength is the maximum length, in characters, of a todo's external reference.
+	MaxExternalRefLength = 256
 	// MaxOpenTodosPerChannel bounds the open todos one channel can hold.
 	MaxOpenTodosPerChannel = 1000
 	// MaxTreeDepth bounds how many levels a tree of subtasks may have (a root todo is level 1).
@@ -41,15 +53,38 @@ type Todo struct {
 	// AutoCompleted: the todo was completed by AutoComplete, not by a person, so it reopens
 	// when one of its subtasks is reopened or an open subtask is added.
 	AutoCompleted bool   `json:"auto_completed,omitempty"`
-	CreateAt      int64  `json:"create_at"`
-	UpdateAt      int64  `json:"update_at"`
-	CompletedAt   int64  `json:"completed_at,omitempty"`
-	CompletedBy   string `json:"completed_by,omitempty"`
+	BlockedReason string `json:"blocked_reason,omitempty"`
+	Result        string `json:"result,omitempty"`
+	// ExternalRef is a caller's stable identifier, unique among the channel's todos.
+	ExternalRef string `json:"external_ref,omitempty"`
+	CreateAt    int64  `json:"create_at"`
+	UpdateAt    int64  `json:"update_at"`
+	CompletedAt int64  `json:"completed_at,omitempty"`
+	CompletedBy string `json:"completed_by,omitempty"`
+	// Revision grows by one with every change of the todo, automatic ones included. Callers
+	// pass it back as expected_revision to make sure they change what they have seen.
+	Revision  int64  `json:"revision"`
+	UpdatedBy string `json:"updated_by,omitempty"`
 }
 
-// IsOpen reports whether the todo still has to be done.
+// validStatus reports whether status is one of the known statuses.
+func validStatus(status string) bool {
+	switch status {
+	case StatusOpen, StatusInProgress, StatusBlocked, StatusDone, StatusCancelled:
+		return true
+	}
+	return false
+}
+
+// isActiveStatus reports whether a todo with this status still has to be done.
+func isActiveStatus(status string) bool {
+	return status != StatusDone && status != StatusCancelled
+}
+
+// IsOpen reports whether the todo is active (open, in progress or blocked), i.e. still has to
+// be done; done and cancelled todos are closed.
 func (t *Todo) IsOpen() bool {
-	return t.Status != StatusDone
+	return isActiveStatus(t.Status)
 }
 
 // Clone returns a copy of the todo.
@@ -58,25 +93,51 @@ func (t *Todo) Clone() *Todo {
 	return &c
 }
 
-func (t *Todo) markDone(now int64, by string, auto bool) {
-	t.Status = StatusDone
+// sameContent reports whether a and b differ only in their change bookkeeping (revision,
+// update time and author), i.e. whether going from a to b is no change at all.
+func sameContent(a, b *Todo) bool {
+	x, y := *a, *b
+	x.Revision, x.UpdateAt, x.UpdatedBy = 0, 0, ""
+	y.Revision, y.UpdateAt, y.UpdatedBy = 0, 0, ""
+	return x == y
+}
+
+// setStatus moves the todo to status. reason is kept only for StatusBlocked. Closing records
+// when and by whom; auto marks a completion done by AutoComplete rather than by a person.
+func (t *Todo) setStatus(status, reason string, now int64, by string, auto bool) {
+	t.Status = status
+	t.BlockedReason = ""
+	if status == StatusBlocked {
+		t.BlockedReason = reason
+	}
+	if isActiveStatus(status) {
+		t.CompletedAt = 0
+		t.CompletedBy = ""
+		t.AutoCompleted = false
+		return
+	}
 	t.CompletedAt = now
 	t.CompletedBy = by
-	t.AutoCompleted = auto
-	t.UpdateAt = now
+	t.AutoCompleted = auto && status == StatusDone
 }
 
-func (t *Todo) markOpen(now int64) {
-	t.Status = StatusOpen
-	t.CompletedAt = 0
-	t.CompletedBy = ""
-	t.AutoCompleted = false
-	t.UpdateAt = now
-}
-
-// ChannelTodos is the stored list of one channel.
+// ChannelTodos is the stored list of one channel. Rev grows with every stored write.
 type ChannelTodos struct {
+	Rev   int64   `json:"rev"`
 	Todos []*Todo `json:"todos"`
+}
+
+// FindByExternalRef returns the todo with the given external reference, or nil.
+func (c *ChannelTodos) FindByExternalRef(ref string) *Todo {
+	if ref == "" {
+		return nil
+	}
+	for _, t := range c.Todos {
+		if t.ExternalRef == ref {
+			return t
+		}
+	}
+	return nil
 }
 
 // Find returns the todo with the given id and its index, or nil and -1.
@@ -104,15 +165,16 @@ func (c *ChannelTodos) Children(todoID string) []*Todo {
 }
 
 // SubtaskCounts returns, per todo id, how many direct subtasks it has and how many are done.
+// Cancelled subtasks are not counted: they will not be done, so they are not part of progress.
 func (c *ChannelTodos) SubtaskCounts() map[string][2]int {
 	counts := map[string][2]int{}
 	for _, t := range c.Todos {
-		if t.ParentID == "" {
+		if t.ParentID == "" || t.Status == StatusCancelled {
 			continue
 		}
 		n := counts[t.ParentID]
 		n[0]++
-		if !t.IsOpen() {
+		if t.Status == StatusDone {
 			n[1]++
 		}
 		counts[t.ParentID] = n
@@ -175,6 +237,38 @@ func (c *ChannelTodos) subtreeHeight(todoID string, seen map[string]bool) int {
 	return height
 }
 
+// Subtree returns the todo followed by all its descendants, depth-first, siblings oldest
+// first. It never loops, even on corrupted data.
+func (c *ChannelTodos) Subtree(todoID string) []*Todo {
+	root, _ := c.Find(todoID)
+	if root == nil {
+		return nil
+	}
+	children := map[string][]*Todo{}
+	for _, t := range c.Todos {
+		if t.ParentID != "" {
+			children[t.ParentID] = append(children[t.ParentID], t)
+		}
+	}
+	seen := map[string]bool{}
+	var out []*Todo
+	var walk func(t *Todo)
+	walk = func(t *Todo) {
+		if seen[t.ID] {
+			return
+		}
+		seen[t.ID] = true
+		out = append(out, t)
+		kids := children[t.ID]
+		sort.SliceStable(kids, func(i, j int) bool { return kids[i].CreateAt < kids[j].CreateAt })
+		for _, k := range kids {
+			walk(k)
+		}
+	}
+	walk(root)
+	return out
+}
+
 // Remove deletes the todo at index i. Its subtasks move up to its parent.
 func (c *ChannelTodos) Remove(i int) {
 	removed := c.Todos[i]
@@ -187,11 +281,13 @@ func (c *ChannelTodos) Remove(i int) {
 }
 
 // Reconcile updates the status of todos with AutoComplete along the chain that starts at
-// fromID (if includeSelf) or at its parent, walking up to the root:
-//   - an open todo whose subtasks are all done becomes done (auto-completed by actor);
-//   - an auto-completed todo with an open subtask becomes open again.
+// fromID (if includeSelf) or at its parent, walking up to the root. Cancelled subtasks do not
+// count; of the others:
+//   - an active todo whose counted subtasks are all done becomes done (auto-completed by actor);
+//   - an auto-completed todo with an active counted subtask becomes open again.
 //
-// Todos completed by a person are never reopened automatically.
+// A todo whose subtasks are all cancelled is left alone, todos completed by a person are never
+// reopened automatically, and a cancelled todo is never changed.
 func (c *ChannelTodos) Reconcile(fromID string, includeSelf bool, now int64, actor string) {
 	var chain []*Todo
 	if includeSelf {
@@ -202,30 +298,32 @@ func (c *ChannelTodos) Reconcile(fromID string, includeSelf bool, now int64, act
 	chain = append(chain, c.ancestors(fromID)...)
 
 	for _, t := range chain {
-		if !t.AutoComplete {
+		if !t.AutoComplete || t.Status == StatusCancelled {
 			continue
 		}
-		children := c.Children(t.ID)
-		if len(children) == 0 {
-			continue
-		}
-		allDone := true
-		for _, child := range children {
+		counted, active := 0, false
+		for _, child := range c.Children(t.ID) {
+			if child.Status == StatusCancelled {
+				continue
+			}
+			counted++
 			if child.IsOpen() {
-				allDone = false
-				break
+				active = true
 			}
 		}
+		if counted == 0 {
+			continue
+		}
 		switch {
-		case allDone && t.IsOpen():
-			t.markDone(now, actor, true)
-		case !allDone && !t.IsOpen() && t.AutoCompleted:
-			t.markOpen(now)
+		case !active && t.IsOpen():
+			t.setStatus(StatusDone, "", now, actor, true)
+		case active && t.Status == StatusDone && t.AutoCompleted:
+			t.setStatus(StatusOpen, "", now, actor, false)
 		}
 	}
 }
 
-// Counts returns the number of open and done todos.
+// Counts returns the number of active and closed todos.
 func (c *ChannelTodos) Counts() (open, done int) {
 	for _, t := range c.Todos {
 		if t.IsOpen() {
@@ -237,12 +335,12 @@ func (c *ChannelTodos) Counts() (open, done int) {
 	return open, done
 }
 
-// PruneDone keeps at most maxDone completed todos, removing the ones completed longest ago.
-// Completed todos that are still part of a tree in use (they have subtasks, or their parent is
-// open) are kept regardless, so a tree never loses pieces while someone works on it.
-// keepID, if set, is never pruned: it is the todo the current request is about, whose side
-// effects (notifications, thread replies) are still to be sent. It returns the removed todos.
-func (c *ChannelTodos) PruneDone(maxDone int, keepID string) []*Todo {
+// PruneDone keeps at most maxDone closed todos, removing the ones closed longest ago. Closed
+// todos that are still part of a tree in use (they have subtasks, or their parent is active)
+// are kept regardless, so a tree never loses pieces while someone works on it. Todos in keep
+// are never pruned: the current request is about them, and their side effects (notifications,
+// thread replies) are still to be sent. It returns the removed todos.
+func (c *ChannelTodos) PruneDone(maxDone int, keep map[string]bool) []*Todo {
 	if maxDone < 0 {
 		maxDone = 0
 	}
@@ -251,10 +349,15 @@ func (c *ChannelTodos) PruneDone(maxDone int, keepID string) []*Todo {
 		return nil
 	}
 
-	counts := c.SubtaskCounts()
+	hasChildren := map[string]bool{}
+	for _, t := range c.Todos {
+		if t.ParentID != "" {
+			hasChildren[t.ParentID] = true
+		}
+	}
 	var candidates []*Todo
 	for _, t := range c.Todos {
-		if t.IsOpen() || counts[t.ID][0] > 0 || (keepID != "" && t.ID == keepID) {
+		if t.IsOpen() || hasChildren[t.ID] || keep[t.ID] {
 			continue
 		}
 		if parent, _ := c.Find(t.ParentID); parent != nil && parent.IsOpen() {
@@ -283,8 +386,8 @@ func (c *ChannelTodos) PruneDone(maxDone int, keepID string) []*Todo {
 	return removed
 }
 
-// Ordered returns the open todos in stored order (newest first), followed, when includeDone
-// is set, by the done todos, most recently completed first.
+// Ordered returns the active todos in stored order (newest first), followed, when includeDone
+// is set, by the closed todos, most recently closed first.
 func (c *ChannelTodos) Ordered(includeDone bool) []*Todo {
 	result := make([]*Todo, 0, len(c.Todos))
 	var done []*Todo
@@ -311,11 +414,44 @@ func validateMessage(message string) (string, error) {
 }
 
 func validateDescription(description string) (string, error) {
-	description = strings.TrimSpace(description)
-	if utf8.RuneCountInString(description) > MaxDescriptionLength {
-		return "", badRequest("description is too long")
+	return validateOptionalText("description", description, MaxDescriptionLength)
+}
+
+func validateResult(result string) (string, error) {
+	return validateOptionalText("result", result, MaxResultLength)
+}
+
+func validateExternalRef(ref string) (string, error) {
+	return validateOptionalText("external_ref", ref, MaxExternalRefLength)
+}
+
+func validateOptionalText(field, text string, maxLength int) (string, error) {
+	text = strings.TrimSpace(text)
+	if utf8.RuneCountInString(text) > maxLength {
+		return "", badRequest(field + " is too long")
 	}
-	return description, nil
+	return text, nil
+}
+
+// validateStatus checks a requested status and its reason, and returns the reason to store.
+func validateStatus(status, reason string) (string, error) {
+	if !validStatus(status) {
+		return "", badRequest(`unknown status; use "open", "in_progress", "blocked", "done" or "cancelled"`)
+	}
+	reason = strings.TrimSpace(reason)
+	if status != StatusBlocked {
+		if reason != "" {
+			return "", badRequest(`"blocked_reason" is only for the status "blocked"`)
+		}
+		return "", nil
+	}
+	if reason == "" {
+		return "", badRequest(`a blocked todo needs a "blocked_reason"`)
+	}
+	if utf8.RuneCountInString(reason) > MaxBlockedReasonLength {
+		return "", badRequest("blocked_reason is too long")
+	}
+	return reason, nil
 }
 
 // checkParent verifies that todoID (or a new todo, if todoID is "") may become a subtask of parentID.

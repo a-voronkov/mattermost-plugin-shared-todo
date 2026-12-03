@@ -148,7 +148,7 @@ func TestCreateValidation(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, statusOf(t, err), "assignee must be a channel member")
 
 	_, err = f.svc.Create(f.alice.Id, f.town.Id, CreateRequest{Message: "x", AssigneeID: f.bot.Id})
-	assert.Equal(t, http.StatusBadRequest, statusOf(t, err), "bots cannot be assigned")
+	assert.Equal(t, http.StatusBadRequest, statusOf(t, err), "the plugin's own bot cannot be assigned")
 
 	otherChannel := f.api.addChannel(f.team, model.ChannelTypeOpen, "other", f.alice)
 	foreignPost := f.api.addPost(otherChannel, f.alice, "hello")
@@ -404,7 +404,7 @@ func TestMembers(t *testing.T) {
 	for _, m := range all {
 		names = append(names, m.Username)
 	}
-	assert.ElementsMatch(t, []string{"alice", "bob"}, names, "bots are not offered")
+	assert.ElementsMatch(t, []string{"alice", "bob"}, names, "the plugin's own bot is not offered")
 
 	found, err := f.svc.Members(f.alice.Id, f.town.Id, "@bo")
 	require.NoError(t, err)
