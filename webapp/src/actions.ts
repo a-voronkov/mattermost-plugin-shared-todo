@@ -1,24 +1,29 @@
 import type {AssignedResponse, PluginState, RhsTab, SeriesListResponse, Todo, TodoListResponse, TodoViewStatus, UserProfile} from './types';
 
-export const CHANNEL_REQUESTED = 'shared-todo/channel-requested' as const;
-export const CHANNEL_RECEIVED = 'shared-todo/channel-received' as const;
-export const CHANNEL_FAILED = 'shared-todo/channel-failed' as const;
-export const ASSIGNED_REQUESTED = 'shared-todo/assigned-requested' as const;
-export const ASSIGNED_RECEIVED = 'shared-todo/assigned-received' as const;
-export const ASSIGNED_FAILED = 'shared-todo/assigned-failed' as const;
-export const TODO_UPSERTED = 'shared-todo/todo-upserted' as const;
-export const TODO_DELETED = 'shared-todo/todo-deleted' as const;
-export const SET_TAB = 'shared-todo/set-tab' as const;
-export const OPEN_ADD_FORM = 'shared-todo/open-add-form' as const;
-export const CLOSE_ADD_FORM = 'shared-todo/close-add-form' as const;
-export const USERS_RECEIVED = 'shared-todo/users-received' as const;
-export const DISMISS_ERROR = 'shared-todo/dismiss-error' as const;
-export const RECURRING_REQUESTED = 'shared-todo/recurring-requested' as const;
-export const RECURRING_RECEIVED = 'shared-todo/recurring-received' as const;
-export const RECURRING_FAILED = 'shared-todo/recurring-failed' as const;
-export const SHOW_RECURRING = 'shared-todo/show-recurring' as const;
-export const OPEN_RECURRING_FORM = 'shared-todo/open-recurring-form' as const;
-export const CLOSE_RECURRING_FORM = 'shared-todo/close-recurring-form' as const;
+// The wire protocol is versioned with the state schema (reducer initialState.schemaVersion).
+// Old bundle closures can still dispatch after a live upgrade: never reuse the action names
+// of an older schema. Bump this namespace with every incompatible state/action payload change.
+// v1: paginated channel lists. v2: recurring series (state slices `recurring` and
+// `recurringForm`, `series_count` in list responses).
+export const CHANNEL_REQUESTED = 'shared-todo/v2/channel-requested' as const;
+export const CHANNEL_RECEIVED = 'shared-todo/v2/channel-received' as const;
+export const CHANNEL_FAILED = 'shared-todo/v2/channel-failed' as const;
+export const ASSIGNED_REQUESTED = 'shared-todo/v2/assigned-requested' as const;
+export const ASSIGNED_RECEIVED = 'shared-todo/v2/assigned-received' as const;
+export const ASSIGNED_FAILED = 'shared-todo/v2/assigned-failed' as const;
+export const TODO_UPSERTED = 'shared-todo/v2/todo-upserted' as const;
+export const TODO_DELETED = 'shared-todo/v2/todo-deleted' as const;
+export const SET_TAB = 'shared-todo/v2/set-tab' as const;
+export const OPEN_ADD_FORM = 'shared-todo/v2/open-add-form' as const;
+export const CLOSE_ADD_FORM = 'shared-todo/v2/close-add-form' as const;
+export const USERS_RECEIVED = 'shared-todo/v2/users-received' as const;
+export const DISMISS_ERROR = 'shared-todo/v2/dismiss-error' as const;
+export const RECURRING_REQUESTED = 'shared-todo/v2/recurring-requested' as const;
+export const RECURRING_RECEIVED = 'shared-todo/v2/recurring-received' as const;
+export const RECURRING_FAILED = 'shared-todo/v2/recurring-failed' as const;
+export const SHOW_RECURRING = 'shared-todo/v2/show-recurring' as const;
+export const OPEN_RECURRING_FORM = 'shared-todo/v2/open-recurring-form' as const;
+export const CLOSE_RECURRING_FORM = 'shared-todo/v2/close-recurring-form' as const;
 
 export const recurringRequested = (channelId: string) => ({type: RECURRING_REQUESTED, channelId});
 export const recurringReceived = (response: SeriesListResponse) => ({type: RECURRING_RECEIVED, response});

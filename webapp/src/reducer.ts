@@ -25,6 +25,8 @@ import {PAGE_SIZE} from './types';
 import type {ChannelListState, PluginState, RecurringState, Todo, TodoViewState} from './types';
 
 export const initialState: PluginState = {
+    // Bumped with the action namespace in actions.ts. 2: recurring series.
+    schemaVersion: 2,
     channels: {},
     assigned: {todos: [], total: 0, limit: PAGE_SIZE, loading: false, error: '', loaded: false},
     rhsTab: 'channel',
@@ -88,6 +90,18 @@ function upsertTodo(list: ChannelListState, todo: Todo, created: boolean): Chann
 }
 
 export function reducer(state: PluginState = initialState, action: PluginAction): PluginState {
+    // Mattermost retains this slice when a live plugin update replaces its reducer.
+    // Old releases cached other shapes (flat channel lists; no series counts) and lack
+    // slices added since (recurring). Invalidate only server-backed caches once, fill in
+    // what an older schema did not have, and keep the source-linked add form and user
+    // preferences.
+    if (state.schemaVersion !== initialState.schemaVersion) {
+        state = {
+            ...initialState, ...state,
+            schemaVersion: initialState.schemaVersion,
+            channels: {}, assigned: initialState.assigned, recurring: {}, recurringForm: initialState.recurringForm,
+        };
+    }
     switch (action.type) {
     case RECURRING_REQUESTED:
     case RECURRING_FAILED:
