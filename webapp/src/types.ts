@@ -30,6 +30,7 @@ export interface AssignedTodo extends Todo {
     channel_name: string;
     channel_type: 'O' | 'P' | 'D' | 'G';
     team_name: string;
+    can_write: boolean;
 }
 
 export interface TodoListResponse {

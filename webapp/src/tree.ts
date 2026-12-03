@@ -63,6 +63,47 @@ export function ancestorIds(todos: Todo[], todoId: string): Set<string> {
     return result;
 }
 
+// The server's limit on nesting: a root todo is level 1.
+export const MAX_TREE_DEPTH = 10;
+
+// level is the todo's depth, 1 for a root todo (as on the server).
+export function level(todos: Todo[], todoId: string): number {
+    return ancestorIds(todos, todoId).size + 1;
+}
+
+// subtreeHeight is the number of levels of the todo's subtree, 1 without subtasks.
+export function subtreeHeight(todos: Todo[], todoId: string): number {
+    const children = new Map<string, string[]>();
+    for (const todo of todos) {
+        if (todo.parent_id) {
+            children.set(todo.parent_id, [...(children.get(todo.parent_id) ?? []), todo.id]);
+        }
+    }
+    const seen = new Set<string>();
+    const height = (id: string): number => {
+        if (seen.has(id)) {
+            return 0;
+        }
+        seen.add(id);
+        return 1 + Math.max(0, ...(children.get(id) ?? []).map(height));
+    };
+    return height(todoId);
+}
+
+// canBeSubtaskOf mirrors the server's check: childId may move under parentId when that is a
+// change, forms no cycle and stays within MAX_TREE_DEPTH. todos must be the channel's full
+// list, completed todos included, or a cycle through a hidden todo goes unnoticed.
+export function canBeSubtaskOf(todos: Todo[], childId: string, parentId: string): boolean {
+    const child = todos.find((todo) => todo.id === childId);
+    if (!child || childId === parentId || child.parent_id === parentId || !todos.some((todo) => todo.id === parentId)) {
+        return false;
+    }
+    if (ancestorIds(todos, parentId).has(childId)) {
+        return false;
+    }
+    return level(todos, parentId) + subtreeHeight(todos, childId) <= MAX_TREE_DEPTH;
+}
+
 export function descendantIds(todos: Todo[], todoId: string): Set<string> {
     const children = new Map<string, string[]>();
     for (const todo of todos) {

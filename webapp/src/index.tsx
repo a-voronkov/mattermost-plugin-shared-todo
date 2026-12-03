@@ -79,16 +79,11 @@ export default class SharedTodoPlugin {
             }
         });
         registry.registerWebSocketEventHandler?.(`custom_${pluginId}_assigned_changed`, refreshAssigned);
+        // Events missed while disconnected may have changed either view; refresh every loaded
+        // one, whichever tab is showing, since switching tabs does not reload a loaded view.
         registry.registerReconnectHandler?.(() => {
-            const root = store.getState();
-            const plugin = selectPluginState(root);
-            const channelId = root.entities.channels.currentChannelId;
-            if (plugin.rhsTab === 'channel' && plugin.channels[channelId]?.loaded) {
-                void loadChannel(dispatch, clientFor(root), channelId, plugin.showCompleted);
-            }
-            if (plugin.rhsTab === 'assigned' && plugin.assigned.loaded) {
-                void loadAssigned(dispatch, clientFor(root), false);
-            }
+            refreshChannel(store.getState().entities.channels.currentChannelId);
+            refreshAssigned();
         });
 
         void loadAssigned(dispatch, clientFor(state), true);

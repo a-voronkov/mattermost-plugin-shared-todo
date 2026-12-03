@@ -18,7 +18,9 @@ export function firstLine(message: string): string {
 
 export function TodoPicker({todos, excludedIds, t, onSelect, onClose}: Props): React.ReactElement {
     const [term, setTerm] = useState('');
-    const [active, setActive] = useState(0);
+    // The highlighted option is tracked by todo id, so a refetch that reorders or shortens the
+    // list cannot make Enter pick a different todo than the one shown highlighted.
+    const [activeId, setActiveId] = useState('');
     const inputRef = useRef<HTMLInputElement>(null);
     const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
     const listboxId = useId();
@@ -29,8 +31,11 @@ export function TodoPicker({todos, excludedIds, t, onSelect, onClose}: Props): R
         ));
     }, [excludedIds, term, todos]);
 
+    const found = options.findIndex(({todo}) => todo.id === activeId);
+    const active = found >= 0 ? found : 0;
+    const setActive = (update: (index: number) => number) => setActiveId(options[update(active)]?.todo.id ?? '');
+
     useEffect(() => inputRef.current?.focus(), []);
-    useEffect(() => setActive(0), [term]);
     useEffect(() => {
         optionRefs.current[active]?.scrollIntoView?.({block: 'nearest'});
     }, [active, options.length]);
@@ -84,7 +89,7 @@ export function TodoPicker({todos, excludedIds, t, onSelect, onClose}: Props): R
                         key={todo.id}
                         style={{paddingLeft: 12 + Math.min(depth, 9) * 14}}
                         title={firstLine(todo.message)}
-                        onMouseEnter={() => setActive(index)}
+                        onMouseEnter={() => setActiveId(todo.id)}
                         onClick={() => choose(index)}
                     >
                         <span className='shared-todo-picker__message'>{firstLine(todo.message)}</span>

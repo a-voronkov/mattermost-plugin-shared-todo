@@ -1,4 +1,4 @@
-import React, {useMemo, useState} from 'react';
+import React, {useMemo, useRef, useState} from 'react';
 
 import {ApiClient} from '../client';
 import type {Translator} from '../i18n';
@@ -31,11 +31,18 @@ export function AddTodoForm({channelId, siteURL, prefillMessage, postId, parentI
     const [error, setError] = useState('');
     const client = useMemo(() => new ApiClient(siteURL), [siteURL]);
 
+    // Guards the keyboard path too: Enter (or key repeat) while a request is pending would
+    // otherwise create the todo again, with its notifications.
+    const inFlight = useRef(false);
     const submit = async () => {
+        if (inFlight.current) {
+            return;
+        }
         if (!message.trim()) {
             setError(t('requiredMessage'));
             return;
         }
+        inFlight.current = true;
         setBusy(true);
         setError('');
         try {
@@ -51,6 +58,7 @@ export function AddTodoForm({channelId, siteURL, prefillMessage, postId, parentI
         } catch (reason) {
             setError(reason instanceof Error ? reason.message : String(reason));
         } finally {
+            inFlight.current = false;
             setBusy(false);
         }
     };

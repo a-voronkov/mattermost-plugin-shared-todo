@@ -65,8 +65,29 @@ describe('TodoItem', () => {
 
     it('labels automatically completed todos and assigned subtasks', () => {
         const done = {...openTodo, parent_id: 'parent-1', status: 'done' as const, auto_completed: true, completed_at: Date.UTC(2024, 0, 3), completed_by: 'finisher'};
-        render(<TodoItem todo={done} assignedView={true} canWrite={true} siteURL='' locale='en' users={users} t={getTranslator('en')} {...handlers}/>);
+        render(<TodoItem todo={done} assignedView={true} parentMessage='Prepare launch' canWrite={true} siteURL='' locale='en' users={users} t={getTranslator('en')} {...handlers}/>);
         expect(screen.getByText(/Closed automatically/)).not.toBeNull();
-        expect(screen.getByText(/subtask/)).not.toBeNull();
+        expect(screen.getByText(/Prepare launch/)).not.toBeNull();
+    });
+
+    it('saves only the fields that changed', () => {
+        const onEdit = jest.fn();
+        render(<TodoItem todo={openTodo} canWrite={true} siteURL='' locale='en' users={users} t={getTranslator('en')} {...handlers} onEdit={onEdit}/>);
+        fireEvent.click(screen.getByRole('button', {name: 'Todo actions'}));
+        fireEvent.click(screen.getByRole('menuitem', {name: 'Edit'}));
+        fireEvent.change(screen.getByRole('textbox', {name: 'Description'}), {target: {value: 'New notes'}});
+        fireEvent.click(screen.getByRole('button', {name: 'Save'}));
+        expect(onEdit).toHaveBeenCalledWith(openTodo, {description: 'New notes'});
+    });
+
+    it('sends auto_complete only for a todo with subtasks', () => {
+        const onEdit = jest.fn();
+        const parent = {...openTodo, subtask_count: 2, subtask_done_count: 1};
+        render(<TodoItem todo={parent} canWrite={true} siteURL='' locale='en' users={users} t={getTranslator('en')} {...handlers} onEdit={onEdit}/>);
+        fireEvent.click(screen.getByRole('button', {name: 'Todo actions'}));
+        fireEvent.click(screen.getByRole('menuitem', {name: 'Edit'}));
+        fireEvent.click(screen.getByRole('checkbox', {name: 'Close when all subtasks are done'}));
+        fireEvent.click(screen.getByRole('button', {name: 'Save'}));
+        expect(onEdit).toHaveBeenCalledWith(parent, {auto_complete: true});
     });
 });

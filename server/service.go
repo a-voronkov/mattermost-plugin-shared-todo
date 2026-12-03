@@ -42,6 +42,9 @@ type AssignedTodo struct {
 	ChannelName        string `json:"channel_name"`
 	ChannelType        string `json:"channel_type"`
 	TeamName           string `json:"team_name"`
+	// CanWrite: the user may change todos in that channel (it may be archived, or posting
+	// restricted), as ListResponse.CanWrite for the channel view.
+	CanWrite bool `json:"can_write"`
 }
 
 // Member is a channel member offered by the assignee picker.
@@ -236,7 +239,31 @@ type change struct {
 	unchanged bool
 	list      *ChannelTodos
 	before    map[string]*Todo // every todo of the list before the update
-	primary   *Todo            // the todo the request was about, after the update; nil if deleted
+	todoID    string           // the todo the request was about
+	primary   *Todo            // that todo after the update; nil if deleted
+}
+
+// ancestorAssignees returns the assignees of the requested todo's parents, before and after
+// the update. Any change to a todo changes its parents' subtask progress, which their
+// assignees see in "assigned to me" even when no status changed.
+func (c *change) ancestorAssignees() []string {
+	var ids []string
+	if c.todoID == "" {
+		return ids
+	}
+	if c.primary != nil {
+		for _, a := range c.list.ancestors(c.todoID) {
+			ids = append(ids, a.AssigneeID)
+		}
+	}
+	seen := map[string]bool{c.todoID: true}
+	for t := c.before[c.todoID]; t != nil && t.ParentID != "" && !seen[t.ParentID]; t = c.before[t.ParentID] {
+		seen[t.ParentID] = true
+		if parent, _ := c.list.Find(t.ParentID); parent != nil {
+			ids = append(ids, parent.AssigneeID)
+		}
+	}
+	return ids
 }
 
 // statusFlips returns the todos whose status the update changed, in their new state.
@@ -261,7 +288,7 @@ func (s *Service) update(channelID, todoID string, fn func(list *ChannelTodos, t
 		return nil, notFound("todo not found")
 	}
 	maxDone := s.config().maxDoneTodos()
-	ch := &change{}
+	ch := &change{todoID: todoID}
 	_, err := s.store.UpdateChannelTodos(channelID, func(list *ChannelTodos) error {
 		ch.list = list
 		ch.before = make(map[string]*Todo, len(list.Todos))
@@ -314,6 +341,7 @@ func (s *Service) afterChange(actorID string, channel *model.Channel, ch *change
 	if ch.primary != nil {
 		assignees = append(assignees, ch.primary.AssigneeID)
 	}
+	assignees = append(assignees, ch.ancestorAssignees()...)
 	s.publishChannelChanged(channel.Id)
 	s.publishAssignedChanged(assignees...)
 }
@@ -402,6 +430,7 @@ func (s *Service) Create(userID, channelID string, req CreateRequest) (*TodoView
 	if err != nil {
 		return nil, err
 	}
+	ch.todoID = todo.ID
 	ch.primary, _ = ch.list.Find(todo.ID)
 
 	s.indexSync(todo.AssigneeID, channelID, todo.ID)
@@ -696,6 +725,7 @@ func (s *Service) Assigned(userID string) ([]*AssignedTodo, error) {
 
 		v := s.newViewer(userID, channel, list)
 		displayName, teamName := s.channelNames(userID, channel)
+		canWrite := s.canWrite(userID, channel)
 		var stale []string
 		for _, todoID := range todoIDs {
 			todo, _ := list.Find(todoID)
@@ -709,6 +739,7 @@ func (s *Service) Assigned(userID string) ([]*AssignedTodo, error) {
 				ChannelName:        channel.Name,
 				ChannelType:        string(channel.Type),
 				TeamName:           teamName,
+				CanWrite:           canWrite,
 			})
 		}
 		if len(stale) > 0 {

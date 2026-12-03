@@ -10,6 +10,8 @@ import {
     openAddForm,
     setShowCompleted,
     setTab,
+    todoDeleted,
+    todoUpserted,
     type PluginAction,
 } from '../actions';
 import {ApiClient} from '../client';
@@ -56,10 +58,12 @@ export function SidebarRight(): React.ReactElement {
     }, [channelId, client, dispatch, plugin.showCompleted]);
 
     useEffect(() => {
-        if (plugin.rhsTab === 'assigned' && !plugin.assigned.loaded && !plugin.assigned.loading) {
+        // After a failure, wait for the user to dismiss the error (the retry) instead of
+        // requesting again at once, in a loop, for as long as the tab is open.
+        if (plugin.rhsTab === 'assigned' && !plugin.assigned.loaded && !plugin.assigned.loading && !plugin.assigned.error) {
             void loadAssigned(dispatch, client, false);
         }
-    }, [client, dispatch, plugin.assigned.loaded, plugin.assigned.loading, plugin.rhsTab]);
+    }, [client, dispatch, plugin.assigned.error, plugin.assigned.loaded, plugin.assigned.loading, plugin.rhsTab]);
 
     const visibleTodos = useMemo(
         () => plugin.rhsTab === 'channel' ? (list?.todos ?? []) : plugin.assigned.todos,
@@ -86,29 +90,28 @@ export function SidebarRight(): React.ReactElement {
         }
         await Promise.all(refreshes);
     };
+    // Show the server's answer at once, then refetch: the change may also have completed or
+    // reopened parents, which only the full list carries.
+    const applyAndRefresh = async (updated: Todo) => {
+        dispatch(todoUpserted(updated, plugin.showCompleted));
+        await refreshAfterMutation(updated.channel_id);
+    };
     const onToggle = async (todo: Todo) => {
-        if (todo.status === 'done') {
-            await client.reopenTodo(todo.channel_id, todo.id);
-        } else {
-            await client.completeTodo(todo.channel_id, todo.id);
-        }
-        await refreshAfterMutation(todo.channel_id);
+        await applyAndRefresh(todo.status === 'done' ? await client.reopenTodo(todo.channel_id, todo.id) : await client.completeTodo(todo.channel_id, todo.id));
     };
     const onEdit = async (todo: Todo, input: UpdateTodoInput) => {
-        await client.editTodo(todo.channel_id, todo.id, input);
-        await refreshAfterMutation(todo.channel_id);
+        await applyAndRefresh(await client.editTodo(todo.channel_id, todo.id, input));
     };
     const onAssign = async (todo: Todo, assigneeId: string) => {
-        await client.assignTodo(todo.channel_id, todo.id, assigneeId);
-        await refreshAfterMutation(todo.channel_id);
+        await applyAndRefresh(await client.assignTodo(todo.channel_id, todo.id, assigneeId));
     };
     const onDelete = async (todo: Todo) => {
         await client.deleteTodo(todo.channel_id, todo.id);
+        dispatch(todoDeleted(todo.channel_id, todo.id));
         await refreshAfterMutation(todo.channel_id);
     };
     const onSetParent = async (todo: Todo, parentId: string) => {
-        await client.setParent(todo.channel_id, todo.id, parentId);
-        await refreshAfterMutation(todo.channel_id);
+        await applyAndRefresh(await client.setParent(todo.channel_id, todo.id, parentId));
     };
     const onItemError = (target: string, message: string) => {
         if (target === 'assigned') {
@@ -119,8 +122,7 @@ export function SidebarRight(): React.ReactElement {
     };
     const onCreate = async (input: CreateTodoInput) => {
         try {
-            await client.createTodo(channelId, input);
-            await refreshAfterMutation(channelId);
+            await applyAndRefresh(await client.createTodo(channelId, input));
         } catch (error) {
             throw new Error(errorText(error));
         }
@@ -140,7 +142,10 @@ export function SidebarRight(): React.ReactElement {
         [list?.todos, plugin.showCompleted],
     );
     const tree = useMemo(() => buildTodoTree(channelTodos), [channelTodos]);
-    const parentTodo = channelTodos.find((todo) => todo.id === plugin.addForm.parent_id);
+    const parentTodo = list?.todos.find((todo) => todo.id === plugin.addForm.parent_id);
+    // "Add todo" on another post starts a new draft (the form keeps its own state, so it must
+    // remount); changing only the parent keeps what was typed.
+    const addFormKey = `${plugin.addForm.post_id}\n${plugin.addForm.prefillMessage}`;
     const sharedItemProps = {siteURL, locale, users, t, onToggle, onEdit, onAssign, onDelete};
     const renderError = (error: string, target: string) => error && (
         <div className='shared-todo-error' role='alert'>
@@ -160,7 +165,15 @@ export function SidebarRight(): React.ReactElement {
                     collapsed={collapsed}
                     canWrite={Boolean(list?.can_write)}
                     onToggleCollapse={() => toggleCollapsed(node.todo.id)}
-                    onAddSubtask={(todo) => dispatch(openAddForm('', '', todo.id))}
+                    onAddSubtask={(todo) => {
+                        // Expand the parent, or the new subtask would be added out of sight.
+                        setCollapsedIds((current) => {
+                            const next = new Set(current);
+                            next.delete(todo.id);
+                            return next;
+                        });
+                        dispatch(openAddForm('', '', todo.id));
+                    }}
                     onSetParent={onSetParent}
                     onError={(message) => onItemError(channelId, message)}
                     {...sharedItemProps}
@@ -196,6 +209,7 @@ export function SidebarRight(): React.ReactElement {
                         {renderError(list?.error ?? '', channelId)}
                         {plugin.addForm.open && list?.can_write && (
                             <AddTodoForm
+                                key={addFormKey}
                                 channelId={channelId}
                                 siteURL={siteURL}
                                 prefillMessage={plugin.addForm.prefillMessage}
@@ -251,7 +265,7 @@ export function SidebarRight(): React.ReactElement {
                                                 todo={todo}
                                                 assignedView={true}
                                                 parentMessage={parent ? firstLine(parent.message) : undefined}
-                                                canWrite={true}
+                                                canWrite={todo.can_write}
                                                 onError={(message) => onItemError('assigned', message)}
                                                 {...sharedItemProps}
                                             />

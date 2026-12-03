@@ -130,7 +130,8 @@ field is a 400, never read as "unassign" or "make it a root todo".
 | `GET /assigned?reminder=true\|false` | — | `{"todos": [AssignedTodo]}` — open todos assigned to the requesting user across all channels, newest first. `reminder=true` triggers the once-a-day bot summary (as upstream; client sends `X-Timezone-Offset` in minutes) |
 
 `AssignedTodo` = Todo plus `"channel_display_name"`, `"channel_name"`,
-`"channel_type"` (`O`/`P`/`D`/`G`) and `"team_name"` (empty for DM/GM). For a DM
+`"channel_type"` (`O`/`P`/`D`/`G`), `"team_name"` (empty for DM/GM) and `"can_write"`
+(whether the user may change todos in that channel, as in the list response). For a DM
 `channel_display_name` is the other user's username.
 
 `post_permalink` is built by the server from `post_id` (`<SiteURL>/_redirect/pl/<post_id>`,
@@ -144,7 +145,7 @@ Mattermost prefixes plugin events as `custom_com.github.a-voronkov.shared-todo_<
 | Event | Broadcast | Data | Client reaction |
 |---|---|---|---|
 | `todos_changed` | channel members (`WebsocketBroadcast.ChannelId`) | `{"channel_id"}` | refetch that channel's list if it is displayed |
-| `assigned_changed` | one user (`UserId`) | `{}` | refetch "Assigned to me" if it is loaded |
+| `assigned_changed` | one user (`UserId`) | `{}` | refetch "Assigned to me" if it is loaded. Sent to the assignees of a changed todo, of todos whose status flipped with it, and of its parents (before and after a move), whose subtask progress changed |
 
 ## Notifications (bot `shared-todo`)
 

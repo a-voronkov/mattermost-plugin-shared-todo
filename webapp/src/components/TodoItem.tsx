@@ -1,9 +1,9 @@
-import React, {useEffect, useMemo, useState} from 'react';
+import React, {useEffect, useMemo, useRef, useState} from 'react';
 
 import {ApiClient} from '../client';
 import type {Translator} from '../i18n';
 import {displayName} from '../selectors';
-import {ancestorIds, descendantIds} from '../tree';
+import {canBeSubtaskOf} from '../tree';
 import type {Todo, UpdateTodoInput, UserProfile} from '../types';
 import {AssigneePicker} from './AssigneePicker';
 import {AutoTextarea} from './AutoTextarea';
@@ -65,6 +65,7 @@ export function TodoItem({
     const [menuOpen, setMenuOpen] = useState(false);
     const [editing, setEditing] = useState(false);
     const [pickerMode, setPickerMode] = useState<PickerMode>('');
+    const [fullTodos, setFullTodos] = useState<Todo[] | null>(null);
     const [confirmingDelete, setConfirmingDelete] = useState(false);
     const [message, setMessage] = useState(todo.message);
     const [description, setDescription] = useState(todo.description ?? '');
@@ -92,7 +93,14 @@ export function TodoItem({
         return user?.username ? `@${user.username}` : displayName(user, t('someone'));
     };
     const formatDate = (timestamp: number | undefined) => timestamp ? new Date(timestamp).toLocaleString(locale) : '';
+    // One request at a time per todo. The ref, unlike the busy state, also stops the keyboard
+    // paths (Enter in the editor or a picker), which disabled buttons do not cover.
+    const inFlight = useRef(false);
     const run = async (operation: () => Promise<void> | void) => {
+        if (inFlight.current) {
+            return;
+        }
+        inFlight.current = true;
         setBusy(true);
         try {
             await operation();
@@ -101,6 +109,7 @@ export function TodoItem({
         } catch (error) {
             onError(errorMessage(error));
         } finally {
+            inFlight.current = false;
             setBusy(false);
         }
     };
@@ -158,15 +167,35 @@ export function TodoItem({
         setPickerMode(mode);
         setMenuOpen(false);
     };
+    // The tree pickers judge every choice against the channel's full list: with completed todos
+    // hidden, the visible list misses the done links of a chain and would offer cycles.
+    const openTreePicker = (mode: 'add-existing' | 'make-parent') => {
+        openPicker(mode);
+        setFullTodos(null);
+        client.getTodos(todo.channel_id, true).then(
+            (response) => setFullTodos(response.todos),
+            (error) => {
+                setPickerMode('');
+                onError(errorMessage(error));
+            },
+        );
+    };
     const excludedIds = useMemo(() => {
-        if (pickerMode === 'add-existing') {
-            return new Set([todo.id, ...ancestorIds(todos, todo.id)]);
+        const excluded = new Set<string>();
+        if (!fullTodos || (pickerMode !== 'add-existing' && pickerMode !== 'make-parent')) {
+            return excluded;
         }
-        if (pickerMode === 'make-parent') {
-            return new Set([todo.id, ...descendantIds(todos, todo.id)]);
+        const visible = new Set(todos.map((candidate) => candidate.id));
+        for (const candidate of fullTodos) {
+            const allowed = pickerMode === 'add-existing' ?
+                canBeSubtaskOf(fullTodos, candidate.id, todo.id) :
+                canBeSubtaskOf(fullTodos, todo.id, candidate.id);
+            if (!allowed || !visible.has(candidate.id)) {
+                excluded.add(candidate.id);
+            }
         }
-        return new Set<string>();
-    }, [pickerMode, todo.id, todos]);
+        return excluded;
+    }, [fullTodos, pickerMode, todo.id, todos]);
 
     return (
         <article
@@ -259,8 +288,8 @@ export function TodoItem({
                                     <button type='button' role='menuitem' disabled={!canWrite || busy} onClick={() => openPicker('assignee')}>{t('assign')}</button>
                                     {todo.assignee_id && <button type='button' role='menuitem' disabled={!canWrite || busy} onClick={() => void run(() => onAssign(todo, ''))}>{t('unassign')}</button>}
                                     {canWrite && onAddSubtask && <button type='button' role='menuitem' disabled={busy} onClick={() => { onAddSubtask(todo); setMenuOpen(false); }}>{t('addSubtask')}</button>}
-                                    {canManageTree && <button type='button' role='menuitem' disabled={busy} onClick={() => openPicker('add-existing')}>{t('addExistingSubtask')}</button>}
-                                    {canManageTree && <button type='button' role='menuitem' disabled={busy} onClick={() => openPicker('make-parent')}>{t('makeSubtaskOf')}</button>}
+                                    {canManageTree && <button type='button' role='menuitem' disabled={busy} onClick={() => openTreePicker('add-existing')}>{t('addExistingSubtask')}</button>}
+                                    {canManageTree && <button type='button' role='menuitem' disabled={busy} onClick={() => openTreePicker('make-parent')}>{t('makeSubtaskOf')}</button>}
                                     {canWrite && onSetParent && todo.parent_id && <button type='button' role='menuitem' disabled={busy} onClick={() => void run(() => onSetParent(todo, ''))}>{t('moveTopLevel')}</button>}
                                     {todo.can_delete && <button type='button' role='menuitem' className='danger' disabled={!canWrite || busy} onClick={() => setConfirmingDelete(true)}>{t('delete')}</button>}
                                 </>
@@ -274,9 +303,12 @@ export function TodoItem({
                             )}
                         </div>
                     )}
-                    {(pickerMode === 'add-existing' || pickerMode === 'make-parent') && (
+                    {(pickerMode === 'add-existing' || pickerMode === 'make-parent') && !fullTodos && (
+                        <div className='shared-todo-picker shared-todo-todo-picker' role='status'>{t('loading')}</div>
+                    )}
+                    {(pickerMode === 'add-existing' || pickerMode === 'make-parent') && fullTodos && (
                         <TodoPicker
-                            todos={todos}
+                            todos={fullTodos}
                             excludedIds={excludedIds}
                             t={t}
                             onClose={() => setPickerMode('')}

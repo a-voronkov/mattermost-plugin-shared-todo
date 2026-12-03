@@ -74,7 +74,7 @@ func TestSyncAssignmentsRepairsTheIndex(t *testing.T) {
 		{ChannelID: f.town.Id, TodoID: model.NewId()},
 		{ChannelID: f.dm.Id, TodoID: open.ID}, // same id, other channel: not ours to touch
 	}
-	raw, _ := json.Marshal(stale)
+	raw, _ := json.Marshal(&assignmentIndex{Rev: 7, Refs: stale})
 	f.api.kv[assignedKey(f.bob.Id)] = raw
 
 	require.NoError(t, f.store.SyncAssignments(f.bob.Id, f.town.Id, open.ID, done.ID, stale[2].TodoID))
@@ -82,10 +82,88 @@ func TestSyncAssignmentsRepairsTheIndex(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []AssignmentRef{{ChannelID: f.town.Id, TodoID: open.ID}, stale[3]}, refs)
 
-	// Already in sync: nothing is written.
-	f.api.casFailures = 1
+	// Already in sync: the content stays, the revision still moves on.
 	require.NoError(t, f.store.SyncAssignments(f.bob.Id, f.town.Id, open.ID))
-	assert.Equal(t, 1, f.api.casFailures)
+	index, _, err := f.store.getAssignmentIndex(f.bob.Id)
+	require.NoError(t, err)
+	assert.Equal(t, int64(9), index.Rev)
+	assert.Equal(t, refs, index.Refs)
+}
+
+// The interleaving from review: the completion's sync reads the index and the completed state,
+// then the todo is reopened and the reopen's sync finds the index already right. Without a
+// revision the completion's compare-and-set would still match and drop the reopened todo.
+func TestStaleSyncCannotDropAReopenedTodo(t *testing.T) {
+	f := newFixture(t)
+	todo, err := f.svc.Create(f.alice.Id, f.town.Id, CreateRequest{Message: "x", AssigneeID: f.bob.Id})
+	require.NoError(t, err)
+	_, err = f.store.UpdateChannelTodos(f.town.Id, func(list *ChannelTodos) error {
+		list.Todos[0].markDone(f.clock, f.alice.Id, false)
+		return nil
+	})
+	require.NoError(t, err)
+
+	f.api.beforeCAS = func(key string) {
+		require.Equal(t, assignedKey(f.bob.Id), key)
+		_, rerr := f.store.UpdateChannelTodos(f.town.Id, func(list *ChannelTodos) error {
+			list.Todos[0].markOpen(f.clock)
+			return nil
+		})
+		require.NoError(t, rerr)
+		require.NoError(t, f.store.SyncAssignments(f.bob.Id, f.town.Id, todo.ID))
+	}
+	require.NoError(t, f.store.SyncAssignments(f.bob.Id, f.town.Id, todo.ID))
+
+	refs, err := f.store.GetAssignments(f.bob.Id)
+	require.NoError(t, err)
+	assert.Equal(t, []AssignmentRef{{ChannelID: f.town.Id, TodoID: todo.ID}}, refs)
+}
+
+func TestParentAssigneeHearsAboutSubtaskProgress(t *testing.T) {
+	f := newFixture(t)
+	parent, err := f.svc.Create(f.alice.Id, f.town.Id, CreateRequest{Message: "parent", AssigneeID: f.bob.Id})
+	require.NoError(t, err)
+	sub, err := f.svc.Create(f.alice.Id, f.town.Id, CreateRequest{Message: "sub", ParentID: parent.ID})
+	require.NoError(t, err)
+	_, err = f.svc.Create(f.alice.Id, f.town.Id, CreateRequest{Message: "other", ParentID: parent.ID})
+	require.NoError(t, err)
+
+	toBob := func() int {
+		n := 0
+		for _, e := range f.api.eventsNamed(WSEventAssignedChanged) {
+			if e.Broadcast.UserId == f.bob.Id {
+				n++
+			}
+		}
+		return n
+	}
+	before := toBob()
+	_, err = f.svc.Complete(f.alice.Id, f.town.Id, sub.ID)
+	require.NoError(t, err)
+	assert.Equal(t, before+1, toBob(), "the parent stays open, but its progress in bob's list changed")
+
+	// Moving the subtask away changes the old parent's progress too.
+	before = toBob()
+	_, err = f.svc.SetParent(f.alice.Id, f.town.Id, sub.ID, "")
+	require.NoError(t, err)
+	assert.Equal(t, before+1, toBob())
+}
+
+func TestAssignedCarriesWritePermission(t *testing.T) {
+	f := newFixture(t)
+	_, err := f.svc.Create(f.alice.Id, f.town.Id, CreateRequest{Message: "x", AssigneeID: f.bob.Id})
+	require.NoError(t, err)
+
+	todos, err := f.svc.Assigned(f.bob.Id)
+	require.NoError(t, err)
+	require.Len(t, todos, 1)
+	assert.True(t, todos[0].CanWrite)
+
+	f.town.DeleteAt = 1 // archived
+	todos, err = f.svc.Assigned(f.bob.Id)
+	require.NoError(t, err)
+	require.Len(t, todos, 1)
+	assert.False(t, todos[0].CanWrite)
 }
 
 func TestPruneNeverRemovesTheRequestedTodo(t *testing.T) {

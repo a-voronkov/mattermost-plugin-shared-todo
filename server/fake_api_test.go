@@ -38,6 +38,9 @@ type fakeAPI struct {
 
 	// casFailures makes the next n KVCompareAndSet calls report a lost race.
 	casFailures int
+	// beforeCAS, if set, runs (once, then cleared) before a KVCompareAndSet, outside the lock:
+	// a concurrent writer that slips in between a read and its compare-and-set.
+	beforeCAS func(key string)
 
 	siteURL       string
 	locale        string
@@ -141,6 +144,10 @@ func (f *fakeAPI) KVSet(key string, value []byte) *model.AppError {
 }
 
 func (f *fakeAPI) KVCompareAndSet(key string, oldValue, newValue []byte) (bool, *model.AppError) {
+	if hook := f.beforeCAS; hook != nil {
+		f.beforeCAS = nil
+		hook(key)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.casFailures > 0 {

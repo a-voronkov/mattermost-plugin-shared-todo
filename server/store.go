@@ -103,40 +103,62 @@ func (s *Store) UpdateChannelTodos(channelID string, fn func(*ChannelTodos) erro
 
 // GetAssignments returns the user's index of assigned open todos.
 func (s *Store) GetAssignments(userID string) ([]AssignmentRef, error) {
-	refs, _, err := s.getAssignments(userID)
-	return refs, err
+	index, _, err := s.getAssignmentIndex(userID)
+	if err != nil {
+		return nil, err
+	}
+	return index.Refs, nil
 }
 
-func (s *Store) getAssignments(userID string) ([]AssignmentRef, []byte, error) {
+// assignmentIndex is the stored form of a user's index. Rev grows with every write, so a
+// compare-and-set based on an older read always fails, even when the refs are the same again
+// (an A-B-A of the content would otherwise let a stale writer through).
+type assignmentIndex struct {
+	Rev  int64           `json:"rev"`
+	Refs []AssignmentRef `json:"refs"`
+}
+
+func (s *Store) getAssignmentIndex(userID string) (*assignmentIndex, []byte, error) {
 	raw, appErr := s.api.KVGet(assignedKey(userID))
 	if appErr != nil {
 		return nil, nil, errors.Wrap(appErr, "failed to load assignments")
 	}
-	refs := []AssignmentRef{}
+	index := &assignmentIndex{Refs: []AssignmentRef{}}
 	if raw == nil {
-		return refs, nil, nil
+		return index, nil, nil
 	}
-	if err := json.Unmarshal(raw, &refs); err != nil {
+	if err := json.Unmarshal(raw, index); err != nil {
 		return nil, nil, errors.Wrapf(err, "failed to decode assignments of user %s", userID)
 	}
-	return refs, raw, nil
+	if index.Refs == nil {
+		index.Refs = []AssignmentRef{}
+	}
+	return index, raw, nil
+}
+
+// putAssignmentIndex stores refs as the next revision of the index read as raw.
+func (s *Store) putAssignmentIndex(userID string, read *assignmentIndex, raw []byte, refs []AssignmentRef) (bool, error) {
+	updated, err := json.Marshal(&assignmentIndex{Rev: read.Rev + 1, Refs: refs})
+	if err != nil {
+		return false, errors.Wrap(err, "failed to encode assignments")
+	}
+	ok, appErr := s.api.KVCompareAndSet(assignedKey(userID), raw, updated)
+	if appErr != nil {
+		return false, errors.Wrap(appErr, "failed to save assignments")
+	}
+	return ok, nil
 }
 
 // UpdateAssignments applies fn to the user's assignment index and stores it atomically.
 func (s *Store) UpdateAssignments(userID string, fn func([]AssignmentRef) []AssignmentRef) error {
 	for i := 0; i < storeRetries; i++ {
-		refs, raw, err := s.getAssignments(userID)
+		index, raw, err := s.getAssignmentIndex(userID)
 		if err != nil {
 			return err
 		}
-		refs = fn(refs)
-		updated, err := json.Marshal(refs)
+		ok, err := s.putAssignmentIndex(userID, index, raw, fn(index.Refs))
 		if err != nil {
-			return errors.Wrap(err, "failed to encode assignments")
-		}
-		ok, appErr := s.api.KVCompareAndSet(assignedKey(userID), raw, updated)
-		if appErr != nil {
-			return errors.Wrap(appErr, "failed to save assignments")
+			return err
 		}
 		if ok {
 			return nil
@@ -160,19 +182,21 @@ func (s *Store) AddAssignment(userID string, ref AssignmentRef) error {
 // SyncAssignments makes the user's index agree with the stored channel list for the given
 // todos: a todo is indexed exactly when it exists, is open and is assigned to the user.
 //
-// The channel list is read inside the index's compare-and-set loop, after the index, so the
-// last successful index write always reflects a channel state at least as new as every
-// other writer's. Concurrent operations on the same todo therefore cannot leave the index
-// missing an open todo, whatever order their index updates run in.
+// The channel list is read inside the index's compare-and-set loop, after the index, and
+// every sync writes a new revision, even when the refs come out the same. So of two syncs
+// that overlap, the one that read the index first fails its compare-and-set and re-reads
+// both: the index always ends up reflecting a channel state at least as new as every other
+// writer's, and concurrent operations on a todo cannot leave the index missing it while open.
 func (s *Store) SyncAssignments(userID, channelID string, todoIDs ...string) error {
 	if userID == "" || len(todoIDs) == 0 {
 		return nil
 	}
 	for i := 0; i < storeRetries; i++ {
-		refs, raw, err := s.getAssignments(userID)
+		index, raw, err := s.getAssignmentIndex(userID)
 		if err != nil {
 			return err
 		}
+		refs := index.Refs
 		list, err := s.GetChannelTodos(channelID)
 		if err != nil {
 			return err
@@ -201,16 +225,9 @@ func (s *Store) SyncAssignments(userID, channelID string, todoIDs ...string) err
 			}
 		}
 
-		encoded, err := json.Marshal(updated)
+		ok, err := s.putAssignmentIndex(userID, index, raw, updated)
 		if err != nil {
-			return errors.Wrap(err, "failed to encode assignments")
-		}
-		if raw != nil && string(raw) == string(encoded) {
-			return nil
-		}
-		ok, appErr := s.api.KVCompareAndSet(assignedKey(userID), raw, encoded)
-		if appErr != nil {
-			return errors.Wrap(appErr, "failed to save assignments")
+			return err
 		}
 		if ok {
 			return nil

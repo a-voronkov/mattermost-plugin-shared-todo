@@ -1,5 +1,5 @@
 import type {Todo} from './types';
-import {ancestorIds, buildTodoTree, descendantIds, flattenTodoTree} from './tree';
+import {ancestorIds, buildTodoTree, canBeSubtaskOf, descendantIds, flattenTodoTree, level, subtreeHeight} from './tree';
 
 const todo = (id: string, createAt: number, parentId = ''): Todo => ({
     id,
@@ -58,5 +58,35 @@ describe('todo picker exclusions', () => {
 
     it('finds descendants to exclude when choosing a parent', () => {
         expect([...descendantIds(todos, 'root')].sort()).toEqual(['child', 'grandchild', 'sibling']);
+    });
+});
+
+describe('canBeSubtaskOf', () => {
+    it('rejects a cycle through a completed todo that the visible list would miss', () => {
+        // A (open) > B (done) > C (open): with completed todos hidden, C looks like a root.
+        const full = [todo('a', 1), {...todo('b', 2, 'a'), status: 'done' as const}, todo('c', 3, 'b')];
+        expect(canBeSubtaskOf(full, 'a', 'c')).toBe(false);
+        const visible = full.filter((candidate) => candidate.status === 'open');
+        expect(canBeSubtaskOf(visible, 'a', 'c')).toBe(true);
+    });
+
+    it('rejects no-ops, self and unknown parents', () => {
+        const list = [todo('root', 1), todo('child', 2, 'root')];
+        expect(canBeSubtaskOf(list, 'child', 'root')).toBe(false);
+        expect(canBeSubtaskOf(list, 'root', 'root')).toBe(false);
+        expect(canBeSubtaskOf(list, 'child', 'missing')).toBe(false);
+        expect(canBeSubtaskOf(list, 'root', 'child')).toBe(false);
+    });
+
+    it('applies the server depth limit to the moved subtree', () => {
+        const chain = Array.from({length: 9}, (_, index) => todo(`l${index + 1}`, index + 1, index ? `l${index}` : ''));
+        const leaf = todo('leaf', 20);
+        const pair = [todo('top', 21), todo('bottom', 22, 'top')];
+        const all = [...chain, leaf, ...pair];
+        expect(level(all, 'l9')).toBe(9);
+        expect(subtreeHeight(all, 'top')).toBe(2);
+        expect(canBeSubtaskOf(all, 'leaf', 'l9')).toBe(true); // level 10
+        expect(canBeSubtaskOf(all, 'top', 'l9')).toBe(false); // would reach level 11
+        expect(canBeSubtaskOf(all, 'top', 'l8')).toBe(true);
     });
 });
