@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"strings"
+	"unicode"
 
 	"github.com/mattermost/mattermost/server/public/model"
 	"github.com/mattermost/mattermost/server/public/plugin"
@@ -94,6 +95,9 @@ func (c *commandRunner) run() string {
 	if len(fields) == 0 {
 		return c.list(false)
 	}
+	for i := range fields[:min(len(fields), 3)] {
+		fields[i] = strings.ToLower(fields[i]) // subcommands and their keywords, not the message
+	}
 
 	var err error
 	var text string
@@ -101,7 +105,7 @@ func (c *commandRunner) run() string {
 	case "list":
 		text = c.list(len(fields) > 1 && fields[1] == "all")
 	case "add":
-		text, err = c.add(c.args.Command)
+		text, err = c.add(afterWords(c.args.Command, 2))
 	case "mine":
 		text, err = c.mine()
 	case "settings":
@@ -142,13 +146,13 @@ func (c *commandRunner) list(includeDone bool) string {
 	var open, done []string
 	for _, t := range resp.Todos {
 		if t.IsOpen() {
-			line := "* " + firstLine(t.Message)
+			line := shortLine(t.Message)
 			if t.AssigneeID != "" {
 				line += " (" + c.t("cmd.list.assignee", "user", c.username(t.AssigneeID)) + ")"
 			}
 			open = append(open, line)
 		} else {
-			line := "* ~~" + firstLine(t.Message) + "~~"
+			line := "~~" + shortLine(t.Message) + "~~"
 			if t.CompletedBy != "" {
 				line += " (" + c.t("cmd.list.completed", "user", c.username(t.CompletedBy)) + ")"
 			}
@@ -160,20 +164,29 @@ func (c *commandRunner) list(includeDone bool) string {
 	if len(open) == 0 {
 		b.WriteString(c.t("cmd.list.empty"))
 	} else {
-		b.WriteString(c.t("cmd.list.header") + "\n\n" + strings.Join(open, "\n"))
+		b.WriteString(c.t("cmd.list.header") + "\n\n" + bulletList(c.locale, open))
 	}
 	if len(done) > 0 {
-		b.WriteString("\n\n" + c.t("cmd.list.done") + "\n\n" + strings.Join(done, "\n"))
+		b.WriteString("\n\n" + c.t("cmd.list.done") + "\n\n" + bulletList(c.locale, done))
 	}
 	return b.String()
 }
 
-// add parses "/todo add [@user] message" from the raw command, keeping the message's spacing.
-func (c *commandRunner) add(raw string) (string, error) {
-	rest := strings.TrimSpace(raw)
-	for _, word := range []string{"/" + commandTrigger, "add"} {
-		rest = strings.TrimSpace(strings.TrimPrefix(rest, word))
+// afterWords returns s without its first n whitespace-separated words, keeping the rest verbatim.
+func afterWords(s string, n int) string {
+	rest := strings.TrimLeftFunc(s, unicode.IsSpace)
+	for i := 0; i < n && rest != ""; i++ {
+		if end := strings.IndexFunc(rest, unicode.IsSpace); end >= 0 {
+			rest = strings.TrimLeftFunc(rest[end:], unicode.IsSpace)
+		} else {
+			rest = ""
+		}
 	}
+	return strings.TrimSpace(rest)
+}
+
+// add handles "/todo add [@user] message"; rest is everything after "add", spacing kept.
+func (c *commandRunner) add(rest string) (string, error) {
 	if rest == "" {
 		return c.t("cmd.add.usage"), nil
 	}
@@ -181,16 +194,21 @@ func (c *commandRunner) add(raw string) (string, error) {
 	req := CreateRequest{Message: rest}
 	assigneeName := ""
 	if strings.HasPrefix(rest, "@") {
-		name, message, _ := strings.Cut(rest, " ")
-		name = strings.TrimPrefix(name, "@")
-		if user, appErr := c.api.GetUserByUsername(name); appErr == nil {
-			if strings.TrimSpace(message) == "" {
-				return c.t("cmd.add.usage"), nil
-			}
-			req.AssigneeID = user.Id
-			req.Message = message
-			assigneeName = user.Username
+		name := strings.TrimRight(strings.TrimPrefix(strings.Fields(rest)[0], "@"), ".,:;!?")
+		user, appErr := c.api.GetUserByUsername(strings.ToLower(name))
+		if appErr != nil {
+			// Not a user: rather than silently adding an unassigned todo that names somebody,
+			// ask again. A todo really starting with "@" can be written with a leading space
+			// escaped, e.g. "/todo add \@here ...".
+			return c.t("cmd.add.unknown_user", "user", name), nil
 		}
+		message := afterWords(rest, 1)
+		if message == "" {
+			return c.t("cmd.add.usage"), nil
+		}
+		req.AssigneeID = user.Id
+		req.Message = message
+		assigneeName = user.Username
 	}
 
 	if _, err := c.service.Create(c.args.UserId, c.args.ChannelId, req); err != nil {
@@ -212,9 +230,9 @@ func (c *commandRunner) mine() (string, error) {
 	}
 	lines := make([]string, 0, len(todos))
 	for _, t := range todos {
-		lines = append(lines, fmt.Sprintf("* %s (%s)", firstLine(t.Message), t.ChannelDisplayName))
+		lines = append(lines, fmt.Sprintf("%s (%s)", shortLine(t.Message), t.ChannelDisplayName))
 	}
-	return c.t("cmd.mine.header") + "\n\n" + strings.Join(lines, "\n"), nil
+	return c.t("cmd.mine.header") + "\n\n" + bulletList(c.locale, lines), nil
 }
 
 func (c *commandRunner) settings(args []string) (string, error) {

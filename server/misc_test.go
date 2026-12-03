@@ -102,14 +102,21 @@ func TestCommands(t *testing.T) {
 
 	assert.Equal(t, "Todo added.", runCommand(f, f.alice, f.town, "/todo add   Buy   milk"))
 	assert.Equal(t, "Todo added and assigned to @bob.", runCommand(f, f.alice, f.town, "/todo add @bob Fix the build"))
-	// An @word that is not a user stays part of the message.
-	assert.Equal(t, "Todo added.", runCommand(f, f.alice, f.town, "/todo add @nobody knows"))
+	// An unknown @name is not silently dropped, and nothing is added; "\@" escapes it.
+	assert.Contains(t, runCommand(f, f.alice, f.town, "/todo add @nobody knows"), "There is no user @nobody")
+	assert.Equal(t, "Todo added.", runCommand(f, f.alice, f.town, "/todo add \\@here is literal"))
+	// Any whitespace separates the name, trailing punctuation is ignored, keywords ignore case.
+	assert.Equal(t, "Todo added and assigned to @bob.", runCommand(f, f.alice, f.town, "/todo ADD @Bob,\tTabbed"))
+	assert.Equal(t, "Todo added and assigned to @bob.", runCommand(f, f.alice, f.town, "/todo add @bob\nOn a new line"))
 	assert.Contains(t, runCommand(f, f.alice, f.town, "/todo add @carol Not a member"), "must be a member of the channel")
 
 	list := runCommand(f, f.bob, f.town, "/todo list")
 	assert.Contains(t, list, "* Buy   milk")
 	assert.Contains(t, list, "* Fix the build (assigned to @bob)")
-	assert.Contains(t, list, "* @nobody knows")
+	assert.Contains(t, list, "* \\@here is literal")
+	assert.Contains(t, list, "* Tabbed (assigned to @bob)")
+	assert.Contains(t, list, "* On a new line (assigned to @bob)")
+	assert.NotContains(t, list, "nobody")
 
 	mine := runCommand(f, f.bob, f.town, "/todo mine")
 	assert.Contains(t, mine, "* Fix the build (TOWN)")

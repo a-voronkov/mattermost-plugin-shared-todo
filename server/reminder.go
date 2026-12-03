@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -34,22 +35,19 @@ func (r *Reminder) MaybeSend(userID string, todos []*AssignedTodo, tzOffsetMinut
 	if !enabled {
 		return
 	}
-	last, err := r.store.GetLastReminder(userID)
-	if err != nil {
-		r.api.LogWarn("Failed to read the last reminder time", "user_id", userID, "err", err.Error())
-		return
-	}
-
 	now := r.service.now()
-	if !reminderDue(last, now, tzOffsetMinutes) {
+	// Claim the day atomically before sending: two tabs loading at once must not both send,
+	// and a duplicate summary is worse than a missed one.
+	claimed, err := r.store.ClaimReminder(userID, now, func(last int64) bool {
+		return reminderDue(last, now, tzOffsetMinutes)
+	})
+	if err != nil {
+		r.api.LogWarn("Failed to claim the daily summary", "user_id", userID, "err", err.Error())
 		return
 	}
-	// Record first: a duplicate summary is worse than a missed one.
-	if err := r.store.SetLastReminder(userID, now); err != nil {
-		r.api.LogError("Failed to save the last reminder time", "user_id", userID, "err", err.Error())
-		return
+	if claimed {
+		r.notifier.DM(userID, r.summary(r.notifier.locale(userID), todos))
 	}
-	r.notifier.DM(userID, r.summary(r.notifier.locale(userID), todos))
 }
 
 func reminderDue(lastMillis, nowMillis int64, tzOffsetMinutes int) bool {
@@ -65,14 +63,19 @@ func reminderDue(lastMillis, nowMillis int64, tzOffsetMinutes int) bool {
 }
 
 func (r *Reminder) summary(locale string, todos []*AssignedTodo) string {
-	var b strings.Builder
-	b.WriteString(tr(locale, "summary.header"))
-	b.WriteString("\n\n")
+	lines := make([]string, 0, len(todos))
 	for _, t := range todos {
-		fmt.Fprintf(&b, "* %s (%s)\n", firstLine(t.Message), t.ChannelDisplayName)
+		lines = append(lines, fmt.Sprintf("%s (%s)", shortLine(t.Message), t.ChannelDisplayName))
 	}
-	return b.String()
+	return tr(locale, "summary.header") + "\n\n" + bulletList(locale, lines)
 }
+
+const (
+	// maxListLines and maxLineRunes keep a list posted by the bot well under Mattermost's
+	// post size limit (16383 characters), however many and however long the todos are.
+	maxListLines = 50
+	maxLineRunes = 200
+)
 
 // firstLine returns the first line of a possibly multi-line markdown message.
 func firstLine(s string) string {
@@ -80,4 +83,27 @@ func firstLine(s string) string {
 		return strings.TrimSpace(s[:i])
 	}
 	return s
+}
+
+// shortLine is the first line of a message, cut to maxLineRunes, for one-line listings.
+func shortLine(s string) string {
+	line := []rune(firstLine(s))
+	if len(line) > maxLineRunes {
+		return string(line[:maxLineRunes]) + "…"
+	}
+	return string(line)
+}
+
+// bulletList renders lines as a markdown list of at most maxListLines items, saying how many
+// more there are.
+func bulletList(locale string, lines []string) string {
+	shown := lines
+	if len(shown) > maxListLines {
+		shown = shown[:maxListLines]
+	}
+	text := "* " + strings.Join(shown, "\n* ")
+	if more := len(lines) - len(shown); more > 0 {
+		text += "\n\n" + tr(locale, "list.more", "count", strconv.Itoa(more))
+	}
+	return text
 }

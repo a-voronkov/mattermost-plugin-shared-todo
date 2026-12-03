@@ -39,8 +39,9 @@ type fakeAPI struct {
 	// casFailures makes the next n KVCompareAndSet calls report a lost race.
 	casFailures int
 
-	siteURL string
-	locale  string
+	siteURL       string
+	locale        string
+	hideFullNames bool
 }
 
 func newFakeAPI() *fakeAPI {
@@ -292,6 +293,7 @@ func (f *fakeAPI) GetConfig() *model.Config {
 	cfg.SetDefaults()
 	cfg.ServiceSettings.SiteURL = model.NewPointer(f.siteURL)
 	cfg.LocalizationSettings.DefaultClientLocale = model.NewPointer(f.locale)
+	cfg.PrivacySettings.ShowFullName = model.NewPointer(!f.hideFullNames)
 	return cfg
 }
 

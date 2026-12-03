@@ -240,8 +240,9 @@ func (c *ChannelTodos) Counts() (open, done int) {
 // PruneDone keeps at most maxDone completed todos, removing the ones completed longest ago.
 // Completed todos that are still part of a tree in use (they have subtasks, or their parent is
 // open) are kept regardless, so a tree never loses pieces while someone works on it.
-// It returns the removed todos.
-func (c *ChannelTodos) PruneDone(maxDone int) []*Todo {
+// keepID, if set, is never pruned: it is the todo the current request is about, whose side
+// effects (notifications, thread replies) are still to be sent. It returns the removed todos.
+func (c *ChannelTodos) PruneDone(maxDone int, keepID string) []*Todo {
 	if maxDone < 0 {
 		maxDone = 0
 	}
@@ -253,7 +254,7 @@ func (c *ChannelTodos) PruneDone(maxDone int) []*Todo {
 	counts := c.SubtaskCounts()
 	var candidates []*Todo
 	for _, t := range c.Todos {
-		if t.IsOpen() || counts[t.ID][0] > 0 {
+		if t.IsOpen() || counts[t.ID][0] > 0 || (keepID != "" && t.ID == keepID) {
 			continue
 		}
 		if parent, _ := c.Find(t.ParentID); parent != nil && parent.IsOpen() {

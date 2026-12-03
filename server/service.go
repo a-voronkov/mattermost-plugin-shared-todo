@@ -218,23 +218,13 @@ func (s *Service) publishAssignedChanged(userIDs ...string) {
 	}
 }
 
-// The assignment index is secondary data: it is updated after the channel list and a failure
-// is only logged, because readers drop refs that no longer match the list.
-func (s *Service) indexAdd(userID, channelID, todoID string) {
-	if userID == "" {
-		return
-	}
-	if err := s.store.AddAssignment(userID, AssignmentRef{ChannelID: channelID, TodoID: todoID}); err != nil {
-		s.api.LogWarn("Failed to update the assignment index", "user_id", userID, "err", err.Error())
-	}
-}
-
-func (s *Service) indexRemove(userID, channelID string, todoIDs ...string) {
-	if userID == "" || len(todoIDs) == 0 {
-		return
-	}
-	if err := s.store.RemoveAssignments(userID, channelID, todoIDs...); err != nil {
-		s.api.LogWarn("Failed to update the assignment index", "user_id", userID, "err", err.Error())
+// indexSync brings the user's assignment index in line with the stored list for these todos.
+// The index is secondary data, updated after the channel list; a failure is logged and not
+// returned, because the change itself is already stored. See Store.SyncAssignments for why
+// concurrent operations cannot leave it wrong.
+func (s *Service) indexSync(userID, channelID string, todoIDs ...string) {
+	if err := s.store.SyncAssignments(userID, channelID, todoIDs...); err != nil {
+		s.api.LogError("Failed to update the assignment index", "user_id", userID, "channel_id", channelID, "err", err.Error())
 	}
 }
 
@@ -264,11 +254,13 @@ func (c *change) statusFlips() []*Todo {
 var errUnchanged = errors.New("unchanged")
 
 // update applies fn to the channel's list under the store's compare-and-set loop. todoID, if
-// set, must exist; fn receives it (nil when todoID is "").
+// set, must exist; fn receives it (nil when todoID is ""). After fn, completed todos beyond
+// the configured number are pruned, never the requested todo itself.
 func (s *Service) update(channelID, todoID string, fn func(list *ChannelTodos, todo *Todo) error) (*change, error) {
 	if todoID != "" && !model.IsValidId(todoID) {
 		return nil, notFound("todo not found")
 	}
+	maxDone := s.config().maxDoneTodos()
 	ch := &change{}
 	_, err := s.store.UpdateChannelTodos(channelID, func(list *ChannelTodos) error {
 		ch.list = list
@@ -282,7 +274,11 @@ func (s *Service) update(channelID, todoID string, fn func(list *ChannelTodos, t
 				return notFound("todo not found")
 			}
 		}
-		return fn(list, todo)
+		if ferr := fn(list, todo); ferr != nil {
+			return ferr
+		}
+		list.PruneDone(maxDone, todoID)
+		return nil
 	})
 	if errors.Is(err, errUnchanged) {
 		ch.unchanged, err = true, nil
@@ -307,11 +303,10 @@ func (s *Service) afterChange(actorID string, channel *model.Channel, ch *change
 	assignees := append([]string{}, extraAssignees...)
 	for _, t := range ch.statusFlips() {
 		assignees = append(assignees, t.AssigneeID)
+		s.indexSync(t.AssigneeID, channel.Id, t.ID)
 		if t.IsOpen() {
-			s.indexAdd(t.AssigneeID, channel.Id, t.ID)
 			s.notifier.ThreadReply("thread.reopened", actorID, t)
 		} else {
-			s.indexRemove(t.AssigneeID, channel.Id, t.ID)
 			s.notifier.Completed(t.CreatorID, actorID, channel, t)
 			s.notifier.ThreadReply("thread.completed", actorID, t)
 		}
@@ -409,7 +404,7 @@ func (s *Service) Create(userID, channelID string, req CreateRequest) (*TodoView
 	}
 	ch.primary, _ = ch.list.Find(todo.ID)
 
-	s.indexAdd(todo.AssigneeID, channelID, todo.ID)
+	s.indexSync(todo.AssigneeID, channelID, todo.ID)
 	s.afterChange(userID, channel, ch)
 	if s.config().notifyAssignee() {
 		s.notifier.Assigned(todo.AssigneeID, userID, channel, todo)
@@ -437,6 +432,9 @@ func (s *Service) Update(userID, channelID, todoID string, req UpdateRequest) (*
 	}
 
 	ch, err := s.update(channelID, todoID, func(list *ChannelTodos, todo *Todo) error {
+		if req.Message == nil && req.Description == nil && req.AutoComplete == nil {
+			return errUnchanged
+		}
 		now := s.now()
 		if req.Message != nil {
 			todo.Message = message
@@ -520,10 +518,8 @@ func (s *Service) Assign(userID, channelID, todoID, assigneeID string) (*TodoVie
 
 	before, after := ch.before[todoID], ch.primary
 	if before.AssigneeID != after.AssigneeID {
-		s.indexRemove(before.AssigneeID, channelID, todoID)
-		if after.IsOpen() {
-			s.indexAdd(after.AssigneeID, channelID, todoID)
-		}
+		s.indexSync(before.AssigneeID, channelID, todoID)
+		s.indexSync(after.AssigneeID, channelID, todoID)
 		s.afterChange(userID, channel, ch, before.AssigneeID)
 		if s.config().notifyAssignee() && after.IsOpen() {
 			s.notifier.Unassigned(before.AssigneeID, userID, channel, after)
@@ -541,7 +537,6 @@ func (s *Service) Complete(userID, channelID, todoID string) (*TodoView, error) 
 		return nil, err
 	}
 
-	maxDone := s.config().maxDoneTodos()
 	ch, err := s.update(channelID, todoID, func(list *ChannelTodos, todo *Todo) error {
 		if !todo.IsOpen() {
 			return errUnchanged
@@ -549,17 +544,10 @@ func (s *Service) Complete(userID, channelID, todoID string) (*TodoView, error) 
 		now := s.now()
 		todo.markDone(now, userID, false)
 		list.Reconcile(todo.ID, false, now, userID)
-		list.PruneDone(maxDone)
 		return nil
 	})
 	if err != nil {
 		return nil, err
-	}
-	if ch.primary == nil {
-		// Pruned right away, which only happens when no completed todos are kept at all.
-		ch.primary = ch.before[todoID]
-		ch.primary.markDone(s.now(), userID, false)
-		s.indexRemove(ch.primary.AssigneeID, channelID, todoID)
 	}
 
 	s.afterChange(userID, channel, ch)
@@ -618,7 +606,7 @@ func (s *Service) Delete(userID, channelID, todoID string) error {
 	}
 
 	deleted := ch.before[todoID]
-	s.indexRemove(deleted.AssigneeID, channelID, todoID)
+	s.indexSync(deleted.AssigneeID, channelID, todoID)
 	s.afterChange(userID, channel, ch, deleted.AssigneeID)
 	s.notifier.ThreadReply("thread.deleted", userID, deleted)
 	return nil
@@ -642,18 +630,22 @@ func (s *Service) Members(userID, channelID, term string) ([]*Member, error) {
 		return nil, errors.Wrap(appErr, "failed to load channel members")
 	}
 
+	// The plugin API returns full names regardless of the privacy setting; apply it here.
+	showFullName := true
+	if cfg := s.api.GetConfig(); cfg != nil && cfg.PrivacySettings.ShowFullName != nil {
+		showFullName = *cfg.PrivacySettings.ShowFullName
+	}
+
 	members := []*Member{}
 	for _, u := range users {
 		if u.IsBot || u.DeleteAt != 0 {
 			continue
 		}
-		members = append(members, &Member{
-			ID:        u.Id,
-			Username:  u.Username,
-			FirstName: u.FirstName,
-			LastName:  u.LastName,
-			Nickname:  u.Nickname,
-		})
+		m := &Member{ID: u.Id, Username: u.Username, Nickname: u.Nickname}
+		if showFullName {
+			m.FirstName, m.LastName = u.FirstName, u.LastName
+		}
+		members = append(members, m)
 		if len(members) == maxMemberResults {
 			break
 		}
@@ -684,7 +676,10 @@ func (s *Service) Assigned(userID string) ([]*AssignedTodo, error) {
 		channel, cerr := s.channel(channelID)
 		if cerr != nil {
 			if _, isAPI := asAPIError(cerr); isAPI {
-				s.indexRemove(userID, channelID, todoIDs...)
+				// The channel is gone: nothing can be in it any more.
+				if rerr := s.store.RemoveAssignments(userID, channelID, todoIDs...); rerr != nil {
+					s.api.LogWarn("Failed to clean the assignment index", "user_id", userID, "err", rerr.Error())
+				}
 			} else {
 				s.api.LogWarn("Failed to load a channel of the assignment index", "channel_id", channelID, "err", cerr.Error())
 			}
@@ -716,7 +711,11 @@ func (s *Service) Assigned(userID string) ([]*AssignedTodo, error) {
 				TeamName:           teamName,
 			})
 		}
-		s.indexRemove(userID, channelID, stale...)
+		if len(stale) > 0 {
+			// Re-checked against the stored list inside the index update, so a todo reopened
+			// or reassigned to the user meanwhile is kept.
+			s.indexSync(userID, channelID, stale...)
+		}
 	}
 
 	sort.SliceStable(result, func(i, j int) bool { return result[i].CreateAt > result[j].CreateAt })

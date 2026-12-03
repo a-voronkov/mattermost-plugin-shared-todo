@@ -168,7 +168,7 @@ func TestCreateFromPostRepliesInThread(t *testing.T) {
 	reply := f.api.created[0]
 	assert.Equal(t, post.Id, reply.RootId)
 	assert.Equal(t, f.bot.Id, reply.UserId)
-	assert.Contains(t, reply.Message, "@alice added a todo")
+	assert.Contains(t, reply.Message, "@"+zeroWidthSpace+"alice added a todo", "the actor is not mentioned about their own action")
 }
 
 func TestAssignNotifiesAndIndexes(t *testing.T) {

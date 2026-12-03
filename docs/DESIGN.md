@@ -97,7 +97,10 @@ Base: `/plugins/com.github.a-voronkov.shared-todo/api/v1`. All requests are
 authenticated by Mattermost (`Mattermost-User-ID` header); the webapp must send
 `X-Requested-With: XMLHttpRequest` and the CSRF header (`X-CSRF-Token` from the
 `MMCSRF` cookie) on non-GET requests. Errors: non-2xx with body `{"error": "<message>"}`.
-Statuses: 400 bad input, 403 no permission, 404 unknown channel/todo, 500 otherwise.
+Statuses: 400 bad input, 401 no `Mattermost-User-ID`, 403 no permission, 404 unknown
+channel/todo (also for a channel the user cannot read, so its existence is not
+revealed), 409 a limit was reached (too many open todos, the channel's stored list
+would exceed 4 MiB) or concurrent writers kept winning the race (retry), 500 otherwise.
 
 Every todo in a response carries extra computed fields for the requesting user:
 `"can_delete": bool`, `"subtask_count": n`, `"subtask_done_count": n`.
@@ -107,8 +110,11 @@ not in the response (e.g. an open subtask of a completed parent while completed
 todos are hidden) is shown at the top level.
 
 Requests that ask for the state a todo already has (complete a done todo, reopen an
-open one, assign the current assignee, set the current parent) succeed and change
-nothing: no events, no notifications.
+open one, assign the current assignee, set the current parent, a `PATCH` without any
+field) succeed and change nothing: no events, no notifications.
+
+`assign` and `parent` require their field to be present: a missing or misspelled
+field is a 400, never read as "unassign" or "make it a root todo".
 
 | Method & path | Body | Response |
 |---|---|---|
@@ -120,14 +126,15 @@ nothing: no events, no notifications.
 | `POST /channels/{channel_id}/todos/{todo_id}/complete` | — | Todo |
 | `POST /channels/{channel_id}/todos/{todo_id}/reopen` | — | Todo |
 | `DELETE /channels/{channel_id}/todos/{todo_id}` | — | `204` |
-| `GET /channels/{channel_id}/members?term=<text>` | — | `[{"id","username","first_name","last_name","nickname"}]`, at most 50 active non-bot channel members matching `term` (the first 50 by username if empty) |
+| `GET /channels/{channel_id}/members?term=<text>` | — | `[{"id","username","first_name","last_name","nickname"}]`, at most 50 active non-bot channel members matching `term` (the first 50 by username if empty); `first_name`/`last_name` are empty when the server's `PrivacySettings.ShowFullName` is off |
 | `GET /assigned?reminder=true\|false` | — | `{"todos": [AssignedTodo]}` — open todos assigned to the requesting user across all channels, newest first. `reminder=true` triggers the once-a-day bot summary (as upstream; client sends `X-Timezone-Offset` in minutes) |
 
 `AssignedTodo` = Todo plus `"channel_display_name"`, `"channel_name"`,
 `"channel_type"` (`O`/`P`/`D`/`G`) and `"team_name"` (empty for DM/GM). For a DM
 `channel_display_name` is the other user's username.
 
-`post_permalink` is built by the server from `post_id` (`<SiteURL>/<team>/pl/<post_id>`)
+`post_permalink` is built by the server from `post_id` (`<SiteURL>/_redirect/pl/<post_id>`,
+which also works for DMs and GMs)
 when the todo is created from a post; clients do not send it.
 
 ## WebSocket events
@@ -144,11 +151,17 @@ Mattermost prefixes plugin events as `custom_com.github.a-voronkov.shared-todo_<
 - Assigning a todo to someone other than yourself (on create or reassign) sends the
   assignee a DM: who assigned it, the message, a link to the channel and, if any, the
   permalink. Controlled by the `NotifyAssignee` setting (default on).
-- Unassigning someone (reassign / unassign) sends them a short DM.
+- Unassigning someone (reassign / unassign) sends them a short DM, under the same
+  setting. (Re)assigning a completed todo sends no DMs.
 - When someone other than its creator completes a todo (directly, or automatically because
   they finished its last subtask), the creator gets a DM.
+- DMs go only to users who can still read the channel (a creator or former assignee may
+  have left it).
 - If `reply_to_thread` is set, the bot replies in the original post's thread when
-  the todo is created, completed, reopened or deleted.
+  the todo is created, completed, reopened or deleted — unless the thread has been
+  moved to another channel since.
+- Bot posts never mention anyone: an `@` in a quoted todo or the actor's name is
+  followed by a zero-width space, so `@channel` or `@user` in a todo does not notify.
 - Daily summary of open assigned todos, as upstream, toggled per user with
   `/todo settings summary on|off` (default on).
 
@@ -165,7 +178,10 @@ Bot messages are English or Russian according to the recipient's Mattermost loca
 /todo help
 ```
 
-Replies are ephemeral.
+Replies are ephemeral. In `/todo add @name …` the name ends at any whitespace and
+trailing `.,:;!?` are ignored; if no user has that name, nothing is added and the
+reply says so (write `\@` to start a todo with a literal `@`). Listings show at most
+50 lines of 200 characters each and say how many more there are.
 
 ## Plugin settings (System Console)
 

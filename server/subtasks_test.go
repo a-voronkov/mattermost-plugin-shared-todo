@@ -249,7 +249,7 @@ func TestPruneKeepsTreesInUse(t *testing.T) {
 		{ID: "done-grandchild", ParentID: "done-parent", Status: StatusDone, CompletedAt: 3},
 		{ID: "lone", Status: StatusDone, CompletedAt: 4},
 	}}
-	removed := list.PruneDone(0)
+	removed := list.PruneDone(0, "")
 	var ids []string
 	for _, r := range removed {
 		ids = append(ids, r.ID)

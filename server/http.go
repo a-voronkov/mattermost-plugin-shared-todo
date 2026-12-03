@@ -142,15 +142,20 @@ func (h *httpAPI) update(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *httpAPI) assign(w http.ResponseWriter, r *http.Request) {
+	// A pointer, so that a body without the field is an error rather than an unassignment.
 	var req struct {
-		AssigneeID string `json:"assignee_id"`
+		AssigneeID *string `json:"assignee_id"`
 	}
 	if err := decode(r, &req); err != nil {
 		h.fail(w, r, err)
 		return
 	}
+	if req.AssigneeID == nil {
+		h.fail(w, r, badRequest(`"assignee_id" is required ("" to unassign)`))
+		return
+	}
 	vars := mux.Vars(r)
-	todo, err := h.service.Assign(userID(r), vars["channel_id"], vars["todo_id"], req.AssigneeID)
+	todo, err := h.service.Assign(userID(r), vars["channel_id"], vars["todo_id"], *req.AssigneeID)
 	if err != nil {
 		h.fail(w, r, err)
 		return
@@ -159,15 +164,20 @@ func (h *httpAPI) assign(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *httpAPI) setParent(w http.ResponseWriter, r *http.Request) {
+	// A pointer, so that a body without the field is an error rather than a move to the top level.
 	var req struct {
-		ParentID string `json:"parent_id"`
+		ParentID *string `json:"parent_id"`
 	}
 	if err := decode(r, &req); err != nil {
 		h.fail(w, r, err)
 		return
 	}
+	if req.ParentID == nil {
+		h.fail(w, r, badRequest(`"parent_id" is required ("" for a top-level todo)`))
+		return
+	}
 	vars := mux.Vars(r)
-	todo, err := h.service.SetParent(userID(r), vars["channel_id"], vars["todo_id"], req.ParentID)
+	todo, err := h.service.SetParent(userID(r), vars["channel_id"], vars["todo_id"], *req.ParentID)
 	if err != nil {
 		h.fail(w, r, err)
 		return

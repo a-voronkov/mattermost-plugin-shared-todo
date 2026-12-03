@@ -51,9 +51,21 @@ func (n *Notifier) permalink(postID string) string {
 	return n.siteURL() + "/_redirect/pl/" + postID
 }
 
+// noMentions keeps user-written text from mentioning anyone when the bot posts it: a zero-width
+// space after "@" breaks Mattermost's mention detection (@user, @channel, @all, @here) while
+// the text reads the same. Otherwise every bot post quoting a todo would notify the people it
+// names again, and "@channel" in a todo would reach the whole channel through the bot even
+// where the author may not use channel mentions.
+func noMentions(text string) string {
+	return strings.ReplaceAll(text, "@", "@"+zeroWidthSpace)
+}
+
+// zeroWidthSpace is invisible in rendered text; written as an escape so it is visible in code.
+const zeroWidthSpace = "\u200b"
+
 // quote formats the todo as a markdown quote, with its permalink when there is one.
 func (n *Notifier) quote(locale string, todo *Todo) string {
-	lines := strings.Split(todo.Message, "\n")
+	lines := strings.Split(noMentions(todo.Message), "\n")
 	if todo.PostPermalink != "" {
 		lines = append(lines, fmt.Sprintf("[%s](%s)", tr(locale, "permalink"), todo.PostPermalink))
 	}
@@ -96,6 +108,11 @@ func (n *Notifier) todoDM(key, recipientID, actorID string, channel *model.Chann
 	if recipientID == "" || recipientID == actorID {
 		return
 	}
+	// The message names the channel and quotes the todo: only for people who can still read it
+	// (a creator or former assignee may have left a private channel since).
+	if !n.api.HasPermissionToChannel(recipientID, channel.Id, model.PermissionReadChannel) {
+		return
+	}
 	locale := n.locale(recipientID)
 	n.DM(recipientID, tr(locale, key,
 		"actor", n.username(actorID),
@@ -135,12 +152,18 @@ func (n *Notifier) ThreadReply(key, actorID string, todo *Todo) {
 		n.api.LogWarn("Failed to load the post of a todo for a thread reply", "post_id", todo.PostID, "err", appErr.Error())
 		return
 	}
+	if post.ChannelId != todo.ChannelID {
+		// The thread was moved to another channel, with another audience: stay silent there.
+		return
+	}
 	rootID := post.Id
 	if post.RootId != "" {
 		rootID = post.RootId
 	}
 	locale := n.defaultLocale()
-	message := tr(locale, key, "actor", n.username(actorID), "todo", n.quote(locale, todo))
+	// The template writes "@{actor}"; the zero-width space keeps the actor from being mentioned
+	// about their own action.
+	message := tr(locale, key, "actor", zeroWidthSpace+n.username(actorID), "todo", n.quote(locale, todo))
 	if _, appErr = n.api.CreatePost(&model.Post{UserId: botID, ChannelId: post.ChannelId, RootId: rootID, Message: message}); appErr != nil {
 		n.api.LogError("Failed to reply in a todo's thread", "post_id", todo.PostID, "err", appErr.Error())
 	}
