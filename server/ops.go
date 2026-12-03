@@ -167,6 +167,12 @@ type preparedOp struct {
 	post          *model.Post
 	permalink     string
 	creatorID     string // create: the todo's creator when a bot creates it for someone, else ""
+
+	// create of a series instance: the series, the occurrence (ms), and the creator and bot
+	// copied from the series, whoever the actor is (the plugin's bot for a scheduled occurrence).
+	seriesID     string
+	occurrenceAt int64
+	createdVia   string
 }
 
 // prepare validates a batch against everything that does not depend on the channel's list,
@@ -353,6 +359,33 @@ type change struct {
 	deleted      []*Todo // explicitly deleted todos (that existed before), as they were
 	pruned       []*Todo // closed todos removed to respect the configured maximum
 	now          int64
+
+	// seriesBefore is every series of the list before the update; changedSeries and
+	// deletedSeries are filled by bumpSeries from the difference.
+	seriesBefore  map[string]*Series
+	changedSeries []string // created or changed series, bookkeeping included
+	deletedSeries []string
+
+	// bookkeeping is set by a hook whose write only records what became of a series'
+	// occurrence (a skip): like updateChannelBookkeeping, it may grow the list past its size
+	// limit by those few bytes, since a refused skip would be refused again every minute.
+	bookkeeping bool
+}
+
+// applyHook is an extra change of a write, run inside its compare-and-set loop after the
+// operations: series writes and the scheduler use it to change list.Series and to create
+// instances (ch.create) in the same atomic write. It may run more than once and must not have
+// side effects outside ch. errUnchanged stores nothing.
+type applyHook func(ch *change) error
+
+// seriesChanged reports whether the write changed the channel's series.
+func (ch *change) seriesChanged() bool {
+	return len(ch.changedSeries) > 0 || len(ch.deletedSeries) > 0
+}
+
+// todosChanged reports whether the write changed any todo.
+func (ch *change) todosChanged() bool {
+	return len(ch.created) > 0 || len(ch.deleted) > 0 || len(ch.pruned) > 0 || len(ch.modified()) > 0
 }
 
 func (ch *change) isCreated(id string) bool {
@@ -381,8 +414,8 @@ var errUnchanged = errors.New("unchanged")
 // apply runs the prepared operations on the channel's list in one atomic store update. Either
 // every operation is applied or, on the first error, none. After the operations, closed todos
 // beyond the configured number are pruned (never one the batch touched), and every changed todo
-// gets its next revision.
-func (s *Service) apply(actorID string, channel *model.Channel, ops []*preparedOp) (*change, error) {
+// gets its next revision. hook, if not nil, runs after the operations, in the same write.
+func (s *Service) apply(actorID string, channel *model.Channel, ops []*preparedOp, hook applyHook) (*change, error) {
 	maxDone := s.config().maxDoneTodos()
 	moderator := false
 	for _, op := range ops {
@@ -400,7 +433,7 @@ func (s *Service) apply(actorID string, channel *model.Channel, ops []*preparedO
 	}
 
 	ch := &change{}
-	_, err := s.store.UpdateChannelTodos(channel.Id, func(list *ChannelTodos) error {
+	attempt := func(list *ChannelTodos) error {
 		// Time never goes back within a channel: a batch may have created todos a few
 		// milliseconds ahead of the clock (see nextCreateAt), and a change after it must not
 		// get an earlier time, or history would list it before the creation.
@@ -417,6 +450,7 @@ func (s *Service) apply(actorID string, channel *model.Channel, ops []*preparedO
 			asked:        map[string]bool{},
 			now:          now,
 			nextCreateAt: now - creates + 1,
+			seriesBefore: make(map[string]*Series, len(list.Series)),
 		}
 		for _, t := range list.Todos {
 			ch.before[t.ID] = t.Clone()
@@ -425,20 +459,33 @@ func (s *Service) apply(actorID string, channel *model.Channel, ops []*preparedO
 				ch.nextCreateAt = t.CreateAt + 1
 			}
 		}
+		for _, sr := range list.Series {
+			ch.seriesBefore[sr.ID] = sr.Clone()
+		}
 		openBefore, _ := list.Counts()
 		for _, op := range ops {
 			if err := ch.applyOp(op, actorID, moderator); err != nil {
 				return atOperation(op.index, err)
 			}
 		}
+		if hook != nil {
+			if err := hook(ch); err != nil {
+				return err
+			}
+		}
 		if open, _ := list.Counts(); open > MaxOpenTodosPerChannel && open > openBefore {
 			return conflict("this channel already has too many open todos")
 		}
 		ch.pruned = list.PruneDone(maxDone, ch.targets)
-		if !ch.bumpRevisions(actorID) {
+		todos := ch.bumpRevisions(actorID)
+		if series := ch.bumpSeries(actorID); !todos && !series {
 			return errUnchanged
 		}
 		return nil
+	}
+	_, err := s.store.updateChannelTodos(channel.Id, func(list *ChannelTodos) (bool, error) {
+		err := attempt(list)
+		return !ch.bookkeeping, err
 	})
 	if errors.Is(err, errUnchanged) {
 		ch.unchanged, err = true, nil
@@ -610,7 +657,13 @@ func (ch *change) create(op *preparedOp, actorID string) error {
 		Status:      StatusOpen,
 		CreateAt:    ch.nextCreateAt,
 	}
-	if op.creatorID != "" && op.creatorID != actorID {
+	switch {
+	case op.seriesID != "":
+		// An instance is the series' todo, whoever triggered it: its creator (and the bot that
+		// created the series for them) may delete it, as they may delete the series.
+		todo.CreatorID, todo.CreatedVia = op.creatorID, op.createdVia
+		todo.SeriesID, todo.OccurrenceAt = op.seriesID, op.occurrenceAt
+	case op.creatorID != "" && op.creatorID != actorID:
 		todo.CreatorID, todo.CreatedVia = op.creatorID, actorID
 	}
 	ch.nextCreateAt++
@@ -716,7 +769,7 @@ func (s *Service) run(userID, channelID string, ops []Operation) (*model.Channel
 }
 
 func (s *Service) runPrepared(userID string, channel *model.Channel, prepared []*preparedOp) (*model.Channel, *change, error) {
-	ch, err := s.apply(userID, channel, prepared)
+	ch, err := s.apply(userID, channel, prepared, nil)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -832,7 +885,7 @@ func (s *Service) History(userID, channelID, todoID string) ([]HistoryEntry, err
 
 func (s *Service) listResponse(userID string, channel *model.Channel, list *ChannelTodos, todos []*Todo) *ListResponse {
 	v := s.newViewer(userID, channel, list)
-	resp := &ListResponse{ChannelID: channel.Id, Revision: list.Rev, Todos: []*TodoView{}, CanWrite: v.writer}
+	resp := &ListResponse{ChannelID: channel.Id, Revision: list.Rev, Todos: []*TodoView{}, CanWrite: v.writer, SeriesCount: len(list.Series)}
 	resp.OpenCount, resp.DoneCount = list.Counts()
 	for _, t := range todos {
 		resp.Todos = append(resp.Todos, v.view(t))

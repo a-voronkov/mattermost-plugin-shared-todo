@@ -1,12 +1,39 @@
 import type {Dispatch} from 'redux';
 
-import {assignedFailed, assignedReceived, assignedRequested, channelFailed, channelReceived, channelRequested, usersReceived, type PluginAction} from './actions';
+import {assignedFailed, assignedReceived, assignedRequested, channelFailed, channelReceived, channelRequested, recurringFailed, recurringReceived, recurringRequested, usersReceived, type PluginAction} from './actions';
 import {ApiClient} from './client';
 import {selectPluginState} from './selectors';
 import {PAGE_SIZE} from './types';
 import type {RootState, TodoViewStatus} from './types';
 
 const errorText = (error: unknown): string => error instanceof Error ? error.message : String(error);
+
+const latestRecurringRequest = new Map<string, number>();
+let recurringRequestSeq = 0;
+
+export async function loadRecurring(dispatch: Dispatch<PluginAction>, client: ApiClient, channelId: string): Promise<void> {
+    if (!channelId) {
+        return;
+    }
+    const seq = ++recurringRequestSeq;
+    latestRecurringRequest.set(channelId, seq);
+    dispatch(recurringRequested(channelId));
+    try {
+        const response = await client.listSeries(channelId);
+        if (latestRecurringRequest.get(channelId) === seq) {
+            dispatch(recurringReceived(response));
+        }
+    } catch (error) {
+        if (latestRecurringRequest.get(channelId) === seq) {
+            dispatch(recurringFailed(channelId, errorText(error)));
+        }
+    }
+}
+
+export function refreshRecurringIfShown(dispatch: Dispatch<PluginAction>, client: ApiClient, root: RootState, channelId: string): Promise<void> {
+    return root.entities.channels.currentChannelId === channelId && selectPluginState(root).recurring[channelId]?.shown ?
+        loadRecurring(dispatch, client, channelId) : Promise.resolve();
+}
 
 // The newest request per channel: responses to older ones are dropped, so two quick changes
 // whose refetches return out of order cannot leave the older state on screen.

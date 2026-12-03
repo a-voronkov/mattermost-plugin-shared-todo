@@ -26,6 +26,8 @@ interface Props {
     collapsed?: boolean;
     assignedView?: boolean;
     parentMessage?: string;
+    seriesSummary?: string;
+    onShowRecurring?: (todo: Todo) => void;
     onToggleCollapse?: () => void;
     onSetStatus: (todo: Todo, status: TodoStatus, blockedReason?: string) => Promise<void> | void;
     onEdit: (todo: Todo, input: UpdateTodoInput) => Promise<void> | void;
@@ -65,6 +67,8 @@ export function TodoItem({
     collapsed = false,
     assignedView = false,
     parentMessage,
+    seriesSummary,
+    onShowRecurring,
     onToggleCollapse,
     onSetStatus,
     onEdit,
@@ -616,6 +620,9 @@ export function TodoItem({
                     <>
                         <div className='shared-todo-item__title-row'>
                             {statusControl}
+                            {todo.series_id && (
+                                <button type='button' className='shared-todo-recurring-mark' aria-label={t('recurringInstance')} title={seriesSummary || t('recurringInstance')} onClick={() => onShowRecurring?.(todo)}>↻</button>
+                            )}
                             <Markdown className='shared-todo-item__message' text={todo.message} siteURL={siteURL}/>
                             {todo.subtask_count > 0 && <span className='shared-todo-progress'>{todo.subtask_done_count}/{todo.subtask_count}</span>}
                             {todo.auto_complete && <span className='shared-todo-auto-chip' title={t('autoComplete')}>{t('auto')}</span>}

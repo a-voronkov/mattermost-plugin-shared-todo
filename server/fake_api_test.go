@@ -42,6 +42,8 @@ type fakeAPI struct {
 	// beforeCAS, if set, runs (once, then cleared) before a KVCompareAndSet, outside the lock:
 	// a concurrent writer that slips in between a read and its compare-and-set.
 	beforeCAS func(key string)
+	// casErrorKey, if set, makes every KVCompareAndSet of that key fail with a store error.
+	casErrorKey string
 
 	siteURL       string
 	locale        string
@@ -152,6 +154,9 @@ func (f *fakeAPI) KVCompareAndSet(key string, oldValue, newValue []byte) (bool, 
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if key == f.casErrorKey {
+		return false, model.NewAppError("fake", "the store is down", nil, "", http.StatusInternalServerError)
+	}
 	if f.casFailures > 0 {
 		f.casFailures--
 		return false, nil

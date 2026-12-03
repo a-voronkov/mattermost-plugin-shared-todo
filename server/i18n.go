@@ -22,6 +22,8 @@ var translations = map[string]map[string]string{
 		"dm.cancelled.many":  "@{actor} cancelled {count} todos you created {where}:\n{todo}",
 		"dm.blocked":         "@{actor} marked a todo you created as blocked {where}:\n{todo}",
 		"dm.blocked.many":    "@{actor} marked {count} todos you created as blocked {where}:\n{todo}",
+		"dm.recurring":       "It is time for a recurring todo assigned to you {where}:\n{todo}",
+		"dm.recurring.many":  "It is time for {count} recurring todos assigned to you {where}:\n{todo}",
 
 		"thread.created":        "@{actor} added a todo from this thread:\n{todo}",
 		"thread.created.many":   "@{actor} added {count} todos from this thread:\n{todo}",
@@ -84,6 +86,8 @@ var translations = map[string]map[string]string{
 		"dm.cancelled.many":  "@{actor} отменил(а) созданные вами задачи ({count}) {where}:\n{todo}",
 		"dm.blocked":         "@{actor} отметил(а) созданную вами задачу как заблокированную {where}:\n{todo}",
 		"dm.blocked.many":    "@{actor} отметил(а) созданные вами задачи ({count}) как заблокированные {where}:\n{todo}",
+		"dm.recurring":       "Пора выполнить повторяющуюся задачу, назначенную вам, {where}:\n{todo}",
+		"dm.recurring.many":  "Пора выполнить повторяющиеся задачи ({count}), назначенные вам, {where}:\n{todo}",
 
 		"thread.created":        "@{actor} добавил(а) задачу из этого обсуждения:\n{todo}",
 		"thread.created.many":   "@{actor} добавил(а) задачи ({count}) из этого обсуждения:\n{todo}",

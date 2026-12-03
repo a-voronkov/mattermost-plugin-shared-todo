@@ -88,7 +88,7 @@ func (s *Store) getChannelTodos(channelID string) (*ChannelTodos, []byte, error)
 // and must not have side effects outside the list. If fn returns an error nothing is stored,
 // and the list fn last worked on is returned with it.
 func (s *Store) UpdateChannelTodos(channelID string, fn func(*ChannelTodos) error) (*ChannelTodos, error) {
-	return s.updateChannelTodos(channelID, fn, true)
+	return s.updateChannelTodos(channelID, func(list *ChannelTodos) (bool, error) { return true, fn(list) })
 }
 
 // updateChannelBookkeeping is UpdateChannelTodos for an update that only changes counters (a
@@ -96,17 +96,20 @@ func (s *Store) UpdateChannelTodos(channelID string, fn func(*ChannelTodos) erro
 // limit keeps todos from being added; refusing a count would leave it wrong for good, since
 // every retry would be refused the same way.
 func (s *Store) updateChannelBookkeeping(channelID string, fn func(*ChannelTodos) error) (*ChannelTodos, error) {
-	return s.updateChannelTodos(channelID, fn, false)
+	return s.updateChannelTodos(channelID, func(list *ChannelTodos) (bool, error) { return false, fn(list) })
 }
 
-func (s *Store) updateChannelTodos(channelID string, fn func(*ChannelTodos) error, limitGrowth bool) (*ChannelTodos, error) {
+// updateChannelTodos is UpdateChannelTodos where fn also tells, for the update it made, whether
+// it must keep the list within maxChannelListBytes (see updateChannelBookkeeping).
+func (s *Store) updateChannelTodos(channelID string, fn func(*ChannelTodos) (limitGrowth bool, err error)) (*ChannelTodos, error) {
 	for i := 0; i < storeRetries; i++ {
 		contentionPause(i)
 		list, raw, err := s.getChannelTodos(channelID)
 		if err != nil {
 			return nil, err
 		}
-		if err = fn(list); err != nil {
+		limitGrowth, err := fn(list)
+		if err != nil {
 			return list, err
 		}
 		list.Rev++

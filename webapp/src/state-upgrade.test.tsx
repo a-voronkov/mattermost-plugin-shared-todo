@@ -3,7 +3,7 @@ import {act, fireEvent, render, screen, waitFor} from '@testing-library/react';
 import {Provider} from 'react-redux';
 import {createStore} from 'redux';
 
-import {openAddForm, setTab} from './actions';
+import {openAddForm, openRecurringForm, setTab, showRecurring} from './actions';
 import {SidebarRight} from './components/SidebarRight';
 import {pluginStateKey} from './manifest';
 import {initialState, reducer} from './reducer';
@@ -23,7 +23,7 @@ const legacy = {
     users: {user1: {id: 'user1', username: 'alex', first_name: '', last_name: '', nickname: '', locale: 'en'}},
 } as unknown as PluginState;
 
-function upgradeStore() {
+function upgradeStore(retained: PluginState = legacy) {
     const host = {
         entities: {
             channels: {currentChannelId: 'channel1', channels: {channel1: {id: 'channel1', display_name: 'Town Square', name: 'town-square', type: 'O', team_id: 'team1'}}},
@@ -31,7 +31,7 @@ function upgradeStore() {
             teams: {currentTeamId: 'team1', teams: {team1: {id: 'team1', name: 'core'}}},
             general: {config: {SiteURL: ''}}, posts: {posts: {}},
         },
-        [pluginStateKey]: legacy,
+        [pluginStateKey]: retained,
     } as unknown as RootState;
     return createStore((state: RootState = host, action: {type: string}) => ({
         ...state,
@@ -88,6 +88,44 @@ it('preserves the source-linked add form and profiles without mutating the old s
 it('does not discard a current-format draft on unrelated host actions', () => {
     const draft = reducer(initialState, openAddForm('New draft', 'post2'));
     expect(reducer(draft, {type: 'host/unrelated-event'} as never)).toBe(draft);
+});
+
+// The schema 1 state (paginated lists, no recurring series), retained across a live upgrade.
+const schema1 = {
+    schemaVersion: 1,
+    channels: {channel1: {channel_id: 'channel1', revision: 1, open_count: 1, done_count: 0, can_write: true, active: {todos: [todo], total: 1, limit: 20, loading: false, error: '', loaded: true}, closed: {todos: [], total: 0, limit: 20, loading: false, error: '', loaded: false}}},
+    assigned: {todos: [], total: 0, limit: 20, loading: false, error: '', loaded: true},
+    rhsTab: 'assigned', addForm: {open: true, prefillMessage: 'Draft', post_id: 'post1', parent_id: ''},
+    users: {user1: {id: 'user1', username: 'alex', first_name: '', last_name: '', nickname: '', locale: 'en'}},
+} as unknown as PluginState;
+
+it('adds the recurring slices to a schema 1 state and drops its caches', () => {
+    const state = reducer(schema1, {type: 'host/replaced-reducer'} as never);
+    expect(state.schemaVersion).toBe(initialState.schemaVersion);
+    expect(state.recurring).toEqual({});
+    expect(state.recurringForm).toEqual({open: false, seriesId: ''});
+    expect(state.channels).toEqual({});
+    expect(state.assigned.loaded).toBe(false);
+    expect(state.addForm).toEqual({open: true, prefillMessage: 'Draft', post_id: 'post1', parent_id: ''});
+    expect(state.rhsTab).toBe('assigned');
+    expect(state.users.user1?.username).toBe('alex');
+    expect(reducer(schema1, openRecurringForm('series1')).recurringForm).toEqual({open: true, seriesId: 'series1'});
+    expect(reducer(schema1, showRecurring('channel1')).recurring.channel1?.shown).toBe(true);
+});
+
+it('ignores a late schema 1 action, whose response carries no series count', () => {
+    const fresh = reducer(schema1, {type: 'host/replaced-reducer'} as never);
+    const late = {type: 'shared-todo/v1/channel-received', status: 'active', limit: 20, response: {channel_id: 'channel1', revision: 9, todos: [todo], open_count: 1, done_count: 0, can_write: true, total: 1}};
+    expect(reducer(fresh, late as never)).toBe(fresh);
+});
+
+it('renders the channel and its add menu after a live upgrade from schema 1', async () => {
+    const store = upgradeStore(schema1);
+    render(<Provider store={store}><SidebarRight/></Provider>);
+    act(() => { store.dispatch(setTab('channel')); });
+    await waitFor(() => expect(screen.getByText('Existing channel task')).not.toBeNull());
+    fireEvent.click(screen.getByRole('button', {name: 'More add options'}));
+    expect(screen.getByRole('menuitem', {name: 'Add recurring todo…'})).not.toBeNull();
 });
 
 // Wire-format actions from the released v0.2 data loaders. Keep these literal: an

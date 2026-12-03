@@ -4,7 +4,7 @@ import type {Dispatch} from 'redux';
 import {openAddForm, type PluginAction} from './actions';
 import {ApiClient} from './client';
 import {SidebarRight} from './components/SidebarRight';
-import {loadAssigned, refreshAssignedIfShown, refreshChannelIfShown} from './data';
+import {loadAssigned, refreshAssignedIfShown, refreshChannelIfShown, refreshRecurringIfShown} from './data';
 import {getTranslator} from './i18n';
 import {pluginId} from './manifest';
 import reducer from './reducer';
@@ -79,11 +79,21 @@ export default class SharedTodoPlugin {
             }
         });
         registry.registerWebSocketEventHandler?.(`custom_${pluginId}_assigned_changed`, refreshAssigned);
+        registry.registerWebSocketEventHandler?.(`custom_${pluginId}_recurring_changed`, (event) => {
+            const channelId = event.data?.channel_id;
+            if (typeof channelId === 'string') {
+                refreshChannel(channelId);
+                const root = store.getState();
+                void refreshRecurringIfShown(dispatch, clientFor(root), root, channelId);
+            }
+        });
         // Events missed while disconnected may have changed either view; refresh every loaded
         // one, whichever tab is showing, since switching tabs does not reload a loaded view.
         registry.registerReconnectHandler?.(() => {
             refreshChannel(store.getState().entities.channels.currentChannelId);
             refreshAssigned();
+            const root = store.getState();
+            void refreshRecurringIfShown(dispatch, clientFor(root), root, root.entities.channels.currentChannelId);
         });
 
         void loadAssigned(dispatch, clientFor(state), true, PAGE_SIZE);

@@ -37,6 +37,20 @@ const handlers = {
 };
 
 describe('TodoItem', () => {
+    it('links an instance to its recurring series and uses the loaded summary as tooltip', () => {
+        const todo = {...openTodo, series_id: 's', occurrence_at: 123};
+        const onShowRecurring = jest.fn();
+        const {rerender} = render(<TodoItem todo={todo} canWrite={true} siteURL='' users={users} t={getTranslator('en')} seriesSummary='Every week' onShowRecurring={onShowRecurring} {...handlers}/>);
+        const mark = screen.getByRole('button', {name: 'Show recurring series'});
+        expect(mark.title).toBe('Every week');
+        expect(mark.textContent).toBe('↻');
+        fireEvent.click(mark);
+        expect(onShowRecurring).toHaveBeenCalledWith(todo);
+        rerender(<TodoItem todo={todo} canWrite={false} siteURL='' users={users} t={getTranslator('en')} {...handlers}/>);
+        expect(screen.getByRole('button', {name: 'Show recurring series'}).title).toBe('Show recurring series');
+        rerender(<TodoItem todo={openTodo} canWrite={false} siteURL='' users={users} t={getTranslator('en')} {...handlers}/>);
+        expect(screen.queryByRole('button', {name: 'Show recurring series'})).toBeNull();
+    });
     beforeEach(() => {
         jest.clearAllMocks();
         globalThis.fetch = jest.fn().mockResolvedValue({ok: true, status: 200, text: async () => JSON.stringify({comments: [], total: 0})}) as unknown as typeof fetch;

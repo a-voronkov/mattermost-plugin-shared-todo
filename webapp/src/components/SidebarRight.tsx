@@ -2,15 +2,18 @@ import React, {useEffect, useMemo, useRef, useState} from 'react';
 import {useDispatch, useSelector, useStore} from 'react-redux';
 import type {Dispatch} from 'redux';
 
-import {assignedFailed, channelFailed, closeAddForm, dismissError, openAddForm, setTab, todoDeleted, todoUpserted, type PluginAction} from '../actions';
+import {assignedFailed, channelFailed, closeAddForm, closeRecurringForm, dismissError, openAddForm, openRecurringForm, setTab, showRecurring, todoDeleted, todoUpserted, type PluginAction} from '../actions';
 import {ApiClient, ApiError} from '../client';
-import {loadAssigned, loadChannel, loadUsers, refreshAssignedIfShown, refreshChannelIfShown} from '../data';
+import {loadAssigned, loadChannel, loadRecurring, loadUsers, refreshAssignedIfShown, refreshChannelIfShown, refreshRecurringIfShown} from '../data';
 import {getTranslator} from '../i18n';
 import {selectCurrentChannelId, selectCurrentUser, selectPluginState, selectSiteURL} from '../selectors';
 import {buildTodoTree, type TodoTreeNode} from '../tree';
 import {PAGE_SIZE} from '../types';
-import type {AssignedTodo, CreateTodoInput, RootState, Todo, TodoStatus, TodoViewStatus, UpdateTodoInput, UserProfile} from '../types';
+import type {AssignedTodo, CreateTodoInput, RootState, Series, Todo, TodoStatus, TodoViewStatus, UpdateTodoInput, UserProfile} from '../types';
+import {AddButton} from './AddButton';
 import {AddTodoForm} from './AddTodoForm';
+import {RecurringForm, type RecurringFormInput} from './RecurringForm';
+import {RecurringSection} from './RecurringSection';
 import {firstLine} from './TodoPicker';
 import {TodoItem} from './TodoItem';
 
@@ -32,6 +35,8 @@ export function SidebarRight(): React.ReactElement {
     const locale = currentUser?.locale;
     const t = useMemo(() => getTranslator(locale), [locale]);
     const list = plugin.channels[channelId];
+    const recurring = plugin.recurring[channelId];
+    const editingSeries = recurring?.series.find((series) => series.id === plugin.recurringForm.seriesId);
     const activeView = list?.active;
     const closedView = list?.closed;
     const users = useMemo<Record<string, UserProfile | undefined>>(() => ({...plugin.users, ...hostProfiles}), [hostProfiles, plugin.users]);
@@ -45,8 +50,17 @@ export function SidebarRight(): React.ReactElement {
             if (plugin.addForm.open) {
                 dispatch(closeAddForm());
             }
+            if (plugin.recurringForm.open) {
+                dispatch(closeRecurringForm());
+            }
         }
-    }, [channelId, dispatch, plugin.addForm.open]);
+    }, [channelId, dispatch, plugin.addForm.open, plugin.recurringForm.open]);
+
+    useEffect(() => {
+        if (recurring?.shown) {
+            void loadRecurring(dispatch, client, channelId);
+        }
+    }, [channelId, client, dispatch, recurring?.shown]);
 
     useEffect(() => {
         const limit = selectPluginState(store.getState()).channels[channelId]?.active.limit ?? PAGE_SIZE;
@@ -95,11 +109,14 @@ export function SidebarRight(): React.ReactElement {
     }, [channel?.name, channel?.type, currentUserId]);
     const missingUserIds = useMemo(() => {
         const ids = visibleTodos.flatMap((todo) => [todo.creator_id, todo.created_via ?? '', todo.assignee_id ?? '', todo.completed_by ?? '']);
+        if (recurring?.shown) {
+            ids.push(...recurring.series.map((series) => series.assignee_id ?? ''));
+        }
         if (directMessageUserId) {
             ids.push(directMessageUserId);
         }
         return [...new Set(ids.filter((id) => id && !users[id] && !requestedUserIds.current.has(id)))];
-    }, [directMessageUserId, users, visibleTodos]);
+    }, [directMessageUserId, recurring?.series, recurring?.shown, users, visibleTodos]);
     const missingKey = missingUserIds.join(',');
     // Each user is requested once; after a failed request, the ids may be asked for again
     // (on the next render that needs them), not in a loop.
@@ -180,6 +197,67 @@ export function SidebarRight(): React.ReactElement {
             throw new Error(errorText(error));
         }
     };
+    // A hidden section is not loaded: it loads when shown, and index.tsx only refreshes shown ones.
+    const refreshSeries = async (changedChannelId: string) => {
+        await Promise.all([refreshRecurringIfShown(dispatch, client, store.getState(), changedChannelId), refreshAfterMutation(changedChannelId)]);
+    };
+    const writeSeries = async (series: Series, write: () => Promise<unknown>) => {
+        try {
+            await write();
+            await refreshSeries(series.channel_id);
+        } catch (error) {
+            if (error instanceof ApiError && (error.code === 'revision_mismatch' || error.code === 'previous_active')) {
+                await refreshSeries(series.channel_id);
+            }
+            throw error;
+        }
+    };
+    const onSaveSeries = async (input: RecurringFormInput) => {
+        const form = plugin.recurringForm;
+        const id = form.seriesId;
+        try {
+            let saved: Series;
+            if (id) {
+                saved = await client.updateSeries(channelId, id, input);
+            } else {
+                if (!input.message || !input.schedule) {
+                    throw new Error(t('requiredMessage'));
+                }
+                saved = await client.createSeries(channelId, {
+                    message: input.message, description: input.description, assignee_id: input.assignee_id,
+                    auto_complete: input.auto_complete, schedule: input.schedule,
+                });
+            }
+            // Refreshes a shown section; one shown just below loads itself (one request, not two).
+            await refreshSeries(channelId);
+            // The saved form is closed here, not by the form: if the user switched tabs meanwhile
+            // it is unmounted, and would come back as an empty form inviting a duplicate. Only
+            // this form (one opened since is a new state object), and the saved series is shown
+            // only if the user is still on the channel tab: a save must not navigate them away.
+            const after = selectPluginState(store.getState());
+            if (after.recurringForm === form) {
+                if (after.rhsTab === 'channel') {
+                    dispatch(showRecurring(channelId, true, saved.id));
+                }
+                dispatch(closeRecurringForm());
+            }
+            return saved;
+        } catch (error) {
+            if (error instanceof ApiError && error.code === 'revision_mismatch') {
+                await refreshSeries(channelId);
+            }
+            throw error;
+        }
+    };
+    const onShowRecurring = (todo: Todo) => {
+        if (todo.channel_id !== channelId) {
+            const assigned = plugin.assigned.todos.find((item) => item.id === todo.id);
+            if (assigned) {
+                window.WebappUtils?.browserHistory.push(`/${assigned.team_name || currentTeamName}/channels/${assigned.channel_name}`);
+            }
+        }
+        dispatch(showRecurring(todo.channel_id, true, todo.series_id));
+    };
     const toggleCollapsed = (todoId: string) => setCollapsedIds((current) => {
         const next = new Set(current);
         if (next.has(todoId)) {
@@ -207,6 +285,7 @@ export function SidebarRight(): React.ReactElement {
         onDelete,
         onCommentsChanged: (todo: Todo) => refreshAfterMutation(todo.channel_id),
         onNeedUsers,
+        onShowRecurring,
     };
     const directMessageUser = directMessageUserId ? users[directMessageUserId] : undefined;
     const directMessageFallback = channel?.display_name?.trim() ?? '';
@@ -239,6 +318,7 @@ export function SidebarRight(): React.ReactElement {
             <React.Fragment key={node.todo.id}>
                 <TodoItem
                     todo={node.todo}
+                    seriesSummary={recurring?.series.find((series) => series.id === node.todo.series_id)?.summary}
                     todos={channelTodos}
                     depth={node.depth}
                     hasChildren={node.children.length > 0}
@@ -278,7 +358,7 @@ export function SidebarRight(): React.ReactElement {
                     {channelSubtitle && <span>{channelSubtitle}</span>}
                 </div>
                 {plugin.rhsTab === 'channel' && list?.can_write && (
-                    <button type='button' className='shared-todo-primary' aria-label={t('addTodo')} onClick={() => dispatch(openAddForm())}>+ {t('addTodo')}</button>
+                    <AddButton t={t} onAdd={() => dispatch(openAddForm())} onRecurring={() => dispatch(openRecurringForm())}/>
                 )}
             </header>
             <div className='shared-todo-tabs' role='tablist'>
@@ -290,6 +370,9 @@ export function SidebarRight(): React.ReactElement {
                 {plugin.rhsTab === 'channel' && (
                     <>
                         {renderError(activeView?.error ?? '', 'active')}
+                        {plugin.recurringForm.open && list?.can_write && (!plugin.recurringForm.seriesId || editingSeries) && (
+                            <RecurringForm key={`${channelId}:${plugin.recurringForm.seriesId}`} channelId={channelId} siteURL={siteURL} currentUser={currentUser} locale={locale} users={users} series={editingSeries} t={t} onSubmit={onSaveSeries} onClose={() => dispatch(closeRecurringForm())}/>
+                        )}
                         {plugin.addForm.open && list?.can_write && (
                             <AddTodoForm
                                 key={addFormKey}
@@ -312,6 +395,22 @@ export function SidebarRight(): React.ReactElement {
                         {activeView?.loaded && tree.length < activeView.total && (
                             <button type='button' className='shared-todo-show-more' disabled={activeView.loading} onClick={() => void loadChannel(dispatch, client, channelId, 'active', activeView.limit + PAGE_SIZE)}>{t('showMore')}</button>
                         )}
+                        <RecurringSection
+                            count={list?.series_count ?? 0}
+                            state={recurring}
+                            canWrite={Boolean(list?.can_write && (!recurring?.loaded || recurring.can_write))}
+                            siteURL={siteURL}
+                            locale={locale}
+                            users={users}
+                            t={t}
+                            onToggle={(shown) => dispatch(showRecurring(channelId, shown))}
+                            onRetry={() => void loadRecurring(dispatch, client, channelId)}
+                            onEdit={(series) => dispatch(openRecurringForm(series.id))}
+                            onRun={(series) => writeSeries(series, async () => { dispatch(todoUpserted(await client.runSeries(series.channel_id, series.id), true)); })}
+                            onPause={(series) => writeSeries(series, () => client.pauseSeries(series.channel_id, series.id, series.revision))}
+                            onResume={(series) => writeSeries(series, () => client.resumeSeries(series.channel_id, series.id, series.revision))}
+                            onDelete={(series) => writeSeries(series, () => client.deleteSeries(series.channel_id, series.id, series.revision))}
+                        />
                     </>
                 )}
                 {plugin.rhsTab === 'assigned' && (
@@ -335,6 +434,7 @@ export function SidebarRight(): React.ReactElement {
                                             <TodoItem
                                                 key={todo.id}
                                                 todo={todo}
+                                                seriesSummary={plugin.recurring[todo.channel_id]?.series.find((series) => series.id === todo.series_id)?.summary}
                                                 assignedView={true}
                                                 parentMessage={parent ? firstLine(parent.message) : todo.parent_message}
                                                 canWrite={todo.can_write}
@@ -360,6 +460,7 @@ export function SidebarRight(): React.ReactElement {
                             <TodoItem
                                 key={todo.id}
                                 todo={todo}
+                                seriesSummary={recurring?.series.find((series) => series.id === todo.series_id)?.summary}
                                 assignedView={true}
                                 parentMessage={todo.parent_message}
                                 canWrite={Boolean(list?.can_write)}

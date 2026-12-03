@@ -12,20 +12,31 @@ import {
     TODO_DELETED,
     TODO_UPSERTED,
     USERS_RECEIVED,
+    RECURRING_REQUESTED,
+    RECURRING_RECEIVED,
+    RECURRING_FAILED,
+    SHOW_RECURRING,
+    OPEN_RECURRING_FORM,
+    CLOSE_RECURRING_FORM,
     type PluginAction,
 } from './actions';
 import {isActive, isClosed} from './status';
 import {PAGE_SIZE} from './types';
-import type {ChannelListState, PluginState, Todo, TodoViewState} from './types';
+import type {ChannelListState, PluginState, RecurringState, Todo, TodoViewState} from './types';
 
 export const initialState: PluginState = {
-    schemaVersion: 1,
+    // Bumped with the action namespace in actions.ts. 2: recurring series.
+    schemaVersion: 2,
     channels: {},
     assigned: {todos: [], total: 0, limit: PAGE_SIZE, loading: false, error: '', loaded: false},
     rhsTab: 'channel',
     addForm: {open: false, prefillMessage: '', post_id: '', parent_id: ''},
     users: {},
+    recurring: {},
+    recurringForm: {open: false, seriesId: ''},
 };
+
+const emptyRecurring = (): RecurringState => ({series: [], loaded: false, loading: false, error: '', shown: false, highlightedId: '', highlightVersion: 0, can_write: false});
 
 const emptyView = (): TodoViewState => ({
     todos: [],
@@ -41,6 +52,7 @@ const emptyChannel = (channelId: string): ChannelListState => ({
     revision: 0,
     open_count: 0,
     done_count: 0,
+    series_count: 0,
     can_write: false,
     active: emptyView(),
     closed: emptyView(),
@@ -79,12 +91,38 @@ function upsertTodo(list: ChannelListState, todo: Todo, created: boolean): Chann
 
 export function reducer(state: PluginState = initialState, action: PluginAction): PluginState {
     // Mattermost retains this slice when a live plugin update replaces its reducer.
-    // Old releases cached flat channel lists, not active/closed pages. Invalidate only
-    // server-backed caches once; keep the source-linked add form and user preferences.
+    // Old releases cached other shapes (flat channel lists; no series counts) and lack
+    // slices added since (recurring). Invalidate only server-backed caches once, fill in
+    // what an older schema did not have, and keep the source-linked add form and user
+    // preferences.
     if (state.schemaVersion !== initialState.schemaVersion) {
-        state = {...state, schemaVersion: initialState.schemaVersion, channels: {}, assigned: initialState.assigned};
+        state = {
+            ...initialState, ...state,
+            schemaVersion: initialState.schemaVersion,
+            channels: {}, assigned: initialState.assigned, recurring: {}, recurringForm: initialState.recurringForm,
+        };
     }
     switch (action.type) {
+    case RECURRING_REQUESTED:
+    case RECURRING_FAILED:
+    case SHOW_RECURRING: {
+        const previous = state.recurring[action.channelId] ?? emptyRecurring();
+        const changes = action.type === RECURRING_REQUESTED ? {loading: true, error: ''} :
+            action.type === RECURRING_FAILED ? {loading: false, error: action.error} : {
+                shown: action.shown, highlightedId: action.highlightedId,
+                highlightVersion: previous.highlightVersion + (action.highlightedId ? 1 : 0),
+            };
+        return {...state, rhsTab: action.type === SHOW_RECURRING && action.shown ? 'channel' : state.rhsTab,
+            recurring: {...state.recurring, [action.channelId]: {...previous, ...changes}}};
+    }
+    case RECURRING_RECEIVED: {
+        const previous = state.recurring[action.response.channel_id] ?? emptyRecurring();
+        return {...state, recurring: {...state.recurring, [action.response.channel_id]: {...previous, series: action.response.series, can_write: action.response.can_write, loaded: true, loading: false, error: ''}}};
+    }
+    case OPEN_RECURRING_FORM:
+        return {...state, rhsTab: 'channel', addForm: {...state.addForm, open: false}, recurringForm: {open: true, seriesId: action.seriesId}};
+    case CLOSE_RECURRING_FORM:
+        return {...state, recurringForm: {open: false, seriesId: ''}};
     case CHANNEL_REQUESTED: {
         const list = state.channels[action.channelId] ?? emptyChannel(action.channelId);
         const view = list[action.status];
@@ -98,6 +136,7 @@ export function reducer(state: PluginState = initialState, action: PluginAction)
             revision: action.response.revision,
             open_count: action.response.open_count,
             done_count: action.response.done_count,
+            series_count: action.response.series_count ?? 0,
             can_write: action.response.can_write,
         } : {};
         return {
@@ -178,7 +217,7 @@ export function reducer(state: PluginState = initialState, action: PluginAction)
     case SET_TAB:
         return {...state, rhsTab: action.tab};
     case OPEN_ADD_FORM:
-        return {...state, rhsTab: 'channel', addForm: {open: true, prefillMessage: action.prefillMessage, post_id: action.postId, parent_id: action.parentId}};
+        return {...state, rhsTab: 'channel', recurringForm: {open: false, seriesId: ''}, addForm: {open: true, prefillMessage: action.prefillMessage, post_id: action.postId, parent_id: action.parentId}};
     case CLOSE_ADD_FORM:
         return {...state, addForm: {open: false, prefillMessage: '', post_id: '', parent_id: ''}};
     case USERS_RECEIVED:

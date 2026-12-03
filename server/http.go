@@ -52,6 +52,7 @@ func newRouter(api MattermostAPI, service *Service, store *Store, notifier *Noti
 	r.HandleFunc("/channels/{channel_id}/todos/{todo_id}/comments/{comment_id}", h.deleteComment).Methods(http.MethodDelete)
 	r.HandleFunc("/channels/{channel_id}/members", h.members).Methods(http.MethodGet)
 	r.HandleFunc("/assigned", h.assigned).Methods(http.MethodGet)
+	h.seriesRoutes(r)
 
 	root.NotFoundHandler = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		writeError(w, http.StatusNotFound, "not found")
@@ -99,10 +100,12 @@ type errorBody struct {
 	Code      string    `json:"code,omitempty"`
 	Operation *int      `json:"operation,omitempty"`
 	Todo      *TodoView `json:"todo,omitempty"`
+	// Series is the stored recurring series a conflict is about.
+	Series *SeriesView `json:"series,omitempty"`
 }
 
 func (h *httpAPI) writeAPIError(w http.ResponseWriter, ae *apiError) {
-	body := errorBody{Error: ae.Message, Code: ae.Code, Todo: ae.View}
+	body := errorBody{Error: ae.Message, Code: ae.Code, Todo: ae.View, Series: ae.SeriesView}
 	if ae.Operation >= 0 {
 		op := ae.Operation
 		body.Operation = &op
@@ -163,6 +166,11 @@ func (h *httpAPI) respond(w http.ResponseWriter, r *http.Request, status int, v 
 func (h *httpAPI) list(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	channelID := mux.Vars(r)["channel_id"]
+	if q.Has("series_id") {
+		resp, err := h.service.SeriesInstances(userID(r), channelID, q.Get("series_id"))
+		h.respond(w, r, http.StatusOK, resp, err)
+		return
+	}
 	if q.Has("external_ref") || q.Has("post_id") {
 		resp, err := h.service.Find(userID(r), channelID, q.Get("external_ref"), q.Get("post_id"))
 		h.respond(w, r, http.StatusOK, resp, err)

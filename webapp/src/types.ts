@@ -11,6 +11,8 @@ export interface Todo {
     id: string;
     channel_id: string;
     parent_id?: string;
+    series_id?: string;
+    occurrence_at?: number;
     message: string;
     description?: string;
     post_id?: string;
@@ -52,6 +54,7 @@ export interface TodoListResponse {
     todos: Todo[];
     open_count: number;
     done_count: number;
+    series_count: number;
     can_write: boolean;
     total: number;
 }
@@ -78,6 +81,7 @@ export interface UserProfile {
     nickname: string;
     locale?: string;
     is_bot?: boolean;
+    timezone?: {useAutomaticTimezone?: boolean | string; automaticTimezone?: string; manualTimezone?: string};
 }
 
 export type Member = UserProfile;
@@ -118,6 +122,7 @@ export interface ChannelListState {
     revision: number;
     open_count: number;
     done_count: number;
+    series_count: number;
     can_write: boolean;
     active: TodoViewState;
     closed: TodoViewState;
@@ -148,6 +153,66 @@ export interface PluginState {
     rhsTab: RhsTab;
     addForm: AddFormState;
     users: Record<string, UserProfile | undefined>;
+    recurring: Record<string, RecurringState | undefined>;
+    recurringForm: {open: boolean; seriesId: string};
+}
+
+export type Freq = 'daily' | 'weekly' | 'monthly';
+export type Weekday = 'MO' | 'TU' | 'WE' | 'TH' | 'FR' | 'SA' | 'SU';
+export interface Schedule {
+    freq: Freq;
+    interval: number;
+    weekdays?: Weekday[];
+    month_days?: number[];
+    month_nth?: {ordinal: number; weekday: Weekday};
+    times: string[];
+    timezone: string;
+    start: string;
+    until?: string;
+}
+export interface Series {
+    id: string;
+    channel_id: string;
+    message: string;
+    description?: string;
+    assignee_id?: string;
+    auto_complete?: boolean;
+    schedule: Schedule;
+    paused?: boolean;
+    creator_id: string;
+    created_via?: string;
+    create_at: number;
+    update_at: number;
+    revision: number;
+    next_at?: number;
+    last_at?: number;
+    last_todo_id?: string;
+    last_skipped_at?: number;
+    last_skip_reason?: string;
+    can_delete: boolean;
+    rrule: string;
+    summary: string;
+    next: number[];
+    active_instance_id?: string;
+}
+export interface SeriesInput {
+    message: string;
+    description?: string;
+    assignee_id?: string;
+    auto_complete?: boolean;
+    schedule: Schedule;
+}
+export interface SchedulePreview {schedule: Schedule; rrule: string; summary: string; next: number[]}
+export interface SeriesListResponse {channel_id: string; series: Series[]; can_write: boolean}
+export interface RecurringState {
+    series: Series[];
+    loaded: boolean;
+    loading: boolean;
+    error: string;
+    shown: boolean;
+    highlightedId: string;
+    highlightVersion: number;
+    can_write: boolean;
 }
 
 export type RootState = HostState & Record<string, unknown>;

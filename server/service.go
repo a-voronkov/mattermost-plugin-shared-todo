@@ -41,6 +41,8 @@ type ListResponse struct {
 	OpenCount int         `json:"open_count"` // active todos of the channel
 	DoneCount int         `json:"done_count"` // closed (done or cancelled) todos of the channel
 	CanWrite  bool        `json:"can_write"`
+	// SeriesCount is the number of the channel's recurring series.
+	SeriesCount int `json:"series_count"`
 	// Total is the number of units of the requested view, all pages together (see ListQuery);
 	// absent for views that are not paginated.
 	Total *int `json:"total,omitempty"`
