@@ -245,7 +245,8 @@ func (s *Service) publishAssignedChanged(userIDs ...string) {
 // indexSync brings the user's assignment index in line with the stored list for these todos.
 // The index is secondary data, updated after the channel list; a failure is logged and not
 // returned, because the change itself is already stored. See Store.SyncAssignments for why
-// concurrent operations cannot leave it wrong.
+// concurrent successful syncs cannot leave it wrong. A later channel list load repairs a
+// failed sync for its viewer through ReconcileChannelAssignments.
 func (s *Service) indexSync(userID, channelID string, todoIDs ...string) {
 	if err := s.store.SyncAssignments(userID, channelID, todoIDs...); err != nil {
 		s.api.LogError("Failed to update the assignment index", "user_id", userID, "channel_id", channelID, "err", err.Error())
@@ -261,9 +262,18 @@ func (s *Service) List(userID, channelID string, includeDone bool) (*ListRespons
 	if err != nil {
 		return nil, err
 	}
-	list, err := s.store.GetChannelTodos(channelID)
+	list, repaired, err := s.store.ReconcileChannelAssignments(userID, channelID)
 	if err != nil {
-		return nil, err
+		// The index is secondary: a failed repair must not hide the authoritative list.
+		// Nothing is acknowledged or queued in memory; a later list load retries it.
+		s.api.LogWarn("Failed to reconcile the assignment index", "user_id", userID, "channel_id", channelID, "err", err.Error())
+		list, err = s.store.GetChannelTodos(channelID)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if repaired {
+		s.publishAssignedChanged(userID)
 	}
 	return s.listResponse(userID, channel, list, list.Ordered(includeDone)), nil
 }
