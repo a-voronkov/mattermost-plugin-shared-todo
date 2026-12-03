@@ -1,5 +1,5 @@
 import {pluginId} from './manifest';
-import type {AssignedResponse, CreateTodoInput, Todo, TodoListResponse, UpdateTodoInput, UserProfile} from './types';
+import type {AssignedResponse, CreateTodoInput, Member, Todo, TodoListResponse, TodoStatus, UpdateTodoInput, UserProfile} from './types';
 
 function sitePath(siteURL: string): string {
     if (!siteURL) {
@@ -18,12 +18,32 @@ function csrfToken(): string {
     return cookie ? decodeURIComponent(cookie.slice('MMCSRF='.length)) : '';
 }
 
-function errorMessage(body: string, status: number): string {
+interface ErrorResponse {
+    error?: string;
+    code?: string;
+    todo?: Todo;
+}
+
+export class ApiError extends Error {
+    readonly status: number;
+    readonly code?: string;
+    readonly todo?: Todo;
+
+    constructor(message: string, status: number, code?: string, todo?: Todo) {
+        super(message);
+        this.name = 'ApiError';
+        this.status = status;
+        this.code = code;
+        this.todo = todo;
+    }
+}
+
+function apiError(body: string, status: number): ApiError {
     try {
-        const parsed = JSON.parse(body) as {error?: string};
-        return parsed.error || `Request failed (${status})`;
+        const parsed = JSON.parse(body) as ErrorResponse;
+        return new ApiError(parsed.error || `Request failed (${status})`, status, parsed.code, parsed.todo);
     } catch {
-        return body || `Request failed (${status})`;
+        return new ApiError(body || `Request failed (${status})`, status);
     }
 }
 
@@ -54,7 +74,7 @@ export class ApiClient {
         const response = await fetch(`${core ? this.coreURL : this.baseURL}${path}`, {...options, method, headers});
         const body = await response.text();
         if (!response.ok) {
-            throw new Error(errorMessage(body, response.status));
+            throw apiError(body, response.status);
         }
         if (!body || response.status === 204) {
             return undefined as T;
@@ -72,6 +92,13 @@ export class ApiClient {
 
     editTodo(channelId: string, todoId: string, input: UpdateTodoInput): Promise<Todo> {
         return this.request(`/channels/${encodeURIComponent(channelId)}/todos/${encodeURIComponent(todoId)}`, {method: 'PATCH', body: JSON.stringify(input)});
+    }
+
+    setStatus(channelId: string, todoId: string, status: TodoStatus, blockedReason?: string, expectedRevision?: number): Promise<Todo> {
+        return this.request(`/channels/${encodeURIComponent(channelId)}/todos/${encodeURIComponent(todoId)}/status`, {
+            method: 'POST',
+            body: JSON.stringify({status, blocked_reason: blockedReason, expected_revision: expectedRevision}),
+        });
     }
 
     setParent(channelId: string, todoId: string, parentId: string): Promise<Todo> {
@@ -94,7 +121,7 @@ export class ApiClient {
         return this.request(`/channels/${encodeURIComponent(channelId)}/todos/${encodeURIComponent(todoId)}`, {method: 'DELETE'});
     }
 
-    getMembers(channelId: string, term: string): Promise<UserProfile[]> {
+    getMembers(channelId: string, term: string): Promise<Member[]> {
         return this.request(`/channels/${encodeURIComponent(channelId)}/members?term=${encodeURIComponent(term)}`);
     }
 

@@ -21,6 +21,7 @@ type fakeAPI struct {
 	mu sync.Mutex
 
 	kv       map[string][]byte
+	expiry   map[string]int64 // key -> ExpireInSeconds of its last set
 	channels map[string]*model.Channel
 	members  map[string]map[string]bool // channel id -> user ids
 	users    map[string]*model.User
@@ -50,6 +51,7 @@ type fakeAPI struct {
 func newFakeAPI() *fakeAPI {
 	return &fakeAPI{
 		kv:       map[string][]byte{},
+		expiry:   map[string]int64{},
 		channels: map[string]*model.Channel{},
 		members:  map[string]map[string]bool{},
 		users:    map[string]*model.User{},
@@ -163,6 +165,39 @@ func (f *fakeAPI) KVCompareAndSet(key string, oldValue, newValue []byte) (bool, 
 		return false, nil
 	}
 	f.kv[key] = append([]byte(nil), newValue...)
+	return true, nil
+}
+
+func (f *fakeAPI) KVCompareAndDelete(key string, oldValue []byte) (bool, *model.AppError) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	cur, exists := f.kv[key]
+	if !exists || !bytes.Equal(cur, oldValue) {
+		return false, nil
+	}
+	delete(f.kv, key)
+	delete(f.expiry, key)
+	return true, nil
+}
+
+// KVSetWithOptions supports what the plugin uses: atomic or plain sets, with an optional
+// expiry that is recorded (in seconds) but never enforced.
+func (f *fakeAPI) KVSetWithOptions(key string, value []byte, options model.PluginKVSetOptions) (bool, *model.AppError) {
+	if options.Atomic {
+		ok, appErr := f.KVCompareAndSet(key, options.OldValue, value)
+		if !ok || appErr != nil {
+			return ok, appErr
+		}
+	} else if appErr := f.KVSet(key, value); appErr != nil {
+		return false, appErr
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if options.ExpireInSeconds > 0 {
+		f.expiry[key] = options.ExpireInSeconds
+	} else {
+		delete(f.expiry, key)
+	}
 	return true, nil
 }
 

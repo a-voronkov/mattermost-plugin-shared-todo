@@ -19,6 +19,7 @@ export function UserChip({user, userId, siteURL, t, disabled = false, onClick}: 
         <button type='button' className='shared-todo-user-chip' disabled={disabled} onClick={onClick}>
             {userId && <img src={`${siteURLPath(siteURL)}/api/v4/users/${encodeURIComponent(userId)}/image`} alt=''/>}
             <span>{label}</span>
+            {user?.is_bot && <span className='shared-todo-bot-tag'>{t('bot')}</span>}
         </button>
     );
 }

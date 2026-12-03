@@ -9,6 +9,8 @@ type MattermostAPI interface {
 	KVGet(key string) ([]byte, *model.AppError)
 	KVSet(key string, value []byte) *model.AppError
 	KVCompareAndSet(key string, oldValue, newValue []byte) (bool, *model.AppError)
+	KVCompareAndDelete(key string, oldValue []byte) (bool, *model.AppError)
+	KVSetWithOptions(key string, value []byte, options model.PluginKVSetOptions) (bool, *model.AppError)
 	KVDelete(key string) *model.AppError
 
 	GetChannel(channelID string) (*model.Channel, *model.AppError)

@@ -15,6 +15,7 @@ import {
     USERS_RECEIVED,
     type PluginAction,
 } from './actions';
+import {isActive, isClosed} from './status';
 import type {ChannelListState, PluginState, Todo} from './types';
 
 export const SHOW_COMPLETED_KEY = 'shared-todo:show-completed';
@@ -38,6 +39,7 @@ export const initialState: PluginState = {
 
 const emptyChannel = (channelId: string): ChannelListState => ({
     channel_id: channelId,
+    revision: 0,
     todos: [],
     open_count: 0,
     done_count: 0,
@@ -49,10 +51,10 @@ const emptyChannel = (channelId: string): ChannelListState => ({
 
 function upsertTodo(list: ChannelListState, todo: Todo, includeDone: boolean): ChannelListState {
     const previous = list.todos.find((item) => item.id === todo.id);
-    const openDelta = (todo.status === 'open' ? 1 : 0) - (previous?.status === 'open' ? 1 : 0);
-    const doneDelta = (todo.status === 'done' ? 1 : 0) - (previous?.status === 'done' ? 1 : 0);
+    const openDelta = (isActive(todo) ? 1 : 0) - (previous && isActive(previous) ? 1 : 0);
+    const doneDelta = (isClosed(todo) ? 1 : 0) - (previous && isClosed(previous) ? 1 : 0);
     const without = list.todos.filter((item) => item.id !== todo.id);
-    const shouldKeep = todo.status === 'open' || includeDone;
+    const shouldKeep = isActive(todo) || includeDone;
     const todos = shouldKeep ? [todo, ...without] : without;
     return {
         ...list,
@@ -90,7 +92,7 @@ export function reducer(state: PluginState = initialState, action: PluginAction)
         const list = state.channels[action.todo.channel_id];
         const channels = list ? {...state.channels, [action.todo.channel_id]: upsertTodo(list, action.todo, action.includeDone)} : state.channels;
         const assignedTodos = state.assigned.todos.map((todo) => todo.id === action.todo.id ? {...todo, ...action.todo} : todo)
-            .filter((todo) => todo.status === 'open');
+            .filter(isActive);
         return {...state, channels, assigned: {...state.assigned, todos: assignedTodos}};
     }
     case TODO_DELETED: {
@@ -106,8 +108,8 @@ export function reducer(state: PluginState = initialState, action: PluginAction)
                 [action.channelId]: {
                     ...list,
                     todos: list.todos.filter((todo) => todo.id !== action.todoId),
-                    open_count: Math.max(0, list.open_count - (deleted?.status === 'open' ? 1 : 0)),
-                    done_count: Math.max(0, list.done_count - (deleted?.status === 'done' ? 1 : 0)),
+                    open_count: Math.max(0, list.open_count - (deleted && isActive(deleted) ? 1 : 0)),
+                    done_count: Math.max(0, list.done_count - (deleted && isClosed(deleted) ? 1 : 0)),
                 },
             },
             assigned: {...state.assigned, todos: state.assigned.todos.filter((todo) => todo.id !== action.todoId)},

@@ -14,12 +14,13 @@ import {
     todoUpserted,
     type PluginAction,
 } from '../actions';
-import {ApiClient} from '../client';
+import {ApiClient, ApiError} from '../client';
 import {loadAssigned, loadChannel, loadUsers, refreshAssignedIfShown, refreshChannelIfShown} from '../data';
 import {getTranslator} from '../i18n';
 import {selectCurrentChannelId, selectCurrentUser, selectPluginState, selectSiteURL} from '../selectors';
+import {isActive} from '../status';
 import {buildTodoTree, type TodoTreeNode} from '../tree';
-import type {AssignedTodo, CreateTodoInput, RootState, Todo, UpdateTodoInput, UserProfile} from '../types';
+import type {AssignedTodo, CreateTodoInput, RootState, Todo, TodoStatus, UpdateTodoInput, UserProfile} from '../types';
 import {AddTodoForm} from './AddTodoForm';
 import {firstLine} from './TodoPicker';
 import {TodoItem} from './TodoItem';
@@ -32,6 +33,7 @@ export function SidebarRight(): React.ReactElement {
     const plugin = useSelector(selectPluginState);
     const channelId = useSelector(selectCurrentChannelId);
     const currentUser = useSelector(selectCurrentUser);
+    const currentUserId = useSelector((state: RootState) => state.entities.users.currentUserId);
     const siteURL = useSelector(selectSiteURL);
     const channel = useSelector((state: RootState) => state.entities.channels.channels[channelId]);
     const hostProfiles = useSelector((state: RootState) => state.entities.users.profiles);
@@ -70,10 +72,26 @@ export function SidebarRight(): React.ReactElement {
         () => plugin.rhsTab === 'channel' ? (list?.todos ?? []) : plugin.assigned.todos,
         [list?.todos, plugin.assigned.todos, plugin.rhsTab],
     );
+    const directMessageUserId = useMemo(() => {
+        if (channel?.type !== 'D' || !currentUserId) {
+            return '';
+        }
+        const ids = channel.name.split('__');
+        if (ids.length !== 2) {
+            return '';
+        }
+        if (ids[0] === ids[1]) {
+            return ids[0] ?? '';
+        }
+        return ids.find((id) => id !== currentUserId) ?? '';
+    }, [channel?.name, channel?.type, currentUserId]);
     const missingUserIds = useMemo(() => {
         const ids = visibleTodos.flatMap((todo) => [todo.creator_id, todo.assignee_id ?? '', todo.completed_by ?? '']);
+        if (directMessageUserId) {
+            ids.push(directMessageUserId);
+        }
         return [...new Set(ids.filter((id) => id && !users[id]))];
-    }, [users, visibleTodos]);
+    }, [directMessageUserId, users, visibleTodos]);
     const missingKey = missingUserIds.join(',');
     useEffect(() => {
         if (missingKey) {
@@ -95,12 +113,22 @@ export function SidebarRight(): React.ReactElement {
         dispatch(todoUpserted(updated, selectPluginState(store.getState()).showCompleted));
         await refreshAfterMutation(updated.channel_id);
     };
-    const onToggle = async (todo: Todo) => {
-        await applyAndRefresh(todo.status === 'done' ? await client.reopenTodo(todo.channel_id, todo.id) : await client.completeTodo(todo.channel_id, todo.id));
+    // Writes that send the revision the user saw: when the todo changed meanwhile, show the
+    // current version before passing the error on (the item tells the user why).
+    const refreshOnConflict = async (todo: Todo, write: () => Promise<Todo>) => {
+        try {
+            await applyAndRefresh(await write());
+        } catch (error) {
+            if (error instanceof ApiError && error.code === 'revision_mismatch') {
+                await refreshAfterMutation(todo.channel_id);
+            }
+            throw error;
+        }
     };
-    const onEdit = async (todo: Todo, input: UpdateTodoInput) => {
-        await applyAndRefresh(await client.editTodo(todo.channel_id, todo.id, input));
-    };
+    const onSetStatus = (todo: Todo, status: TodoStatus, blockedReason?: string) =>
+        refreshOnConflict(todo, () => client.setStatus(todo.channel_id, todo.id, status, blockedReason, todo.revision));
+    const onEdit = (todo: Todo, input: UpdateTodoInput) =>
+        refreshOnConflict(todo, () => client.editTodo(todo.channel_id, todo.id, input));
     const onAssign = async (todo: Todo, assigneeId: string) => {
         await applyAndRefresh(await client.assignTodo(todo.channel_id, todo.id, assigneeId));
     };
@@ -137,7 +165,7 @@ export function SidebarRight(): React.ReactElement {
     });
 
     const channelTodos = useMemo(
-        () => (list?.todos ?? []).filter((todo) => plugin.showCompleted || todo.status === 'open'),
+        () => (list?.todos ?? []).filter((todo) => plugin.showCompleted || isActive(todo)),
         [list?.todos, plugin.showCompleted],
     );
     const tree = useMemo(() => buildTodoTree(channelTodos), [channelTodos]);
@@ -145,7 +173,15 @@ export function SidebarRight(): React.ReactElement {
     // "Add todo" on another post starts a new draft (the form keeps its own state, so it must
     // remount); changing only the parent keeps what was typed.
     const addFormKey = `${plugin.addForm.post_id}\n${plugin.addForm.prefillMessage}`;
-    const sharedItemProps = {siteURL, locale, users, t, onToggle, onEdit, onAssign, onDelete};
+    const sharedItemProps = {siteURL, locale, users, t, onSetStatus, onEdit, onAssign, onDelete};
+    const directMessageUser = directMessageUserId ? users[directMessageUserId] : undefined;
+    const directMessageFallback = channel?.display_name?.trim() ?? '';
+    const directMessageSubtitle = !currentUserId ? '' :
+        (directMessageUser?.username ? `@${directMessageUser.username}` :
+            (directMessageFallback && !directMessageFallback.includes('__') ? directMessageFallback : ''));
+    const channelSubtitle = channel?.type === 'D' ?
+        directMessageSubtitle :
+        (channel?.display_name ?? '');
     // Dismissing an error is the retry: a list that never loaded is requested again. (The
     // assigned list's effect does that by itself once its error is cleared.)
     const dismissAndRetry = (target: string) => {
@@ -200,7 +236,7 @@ export function SidebarRight(): React.ReactElement {
             <header className='shared-todo-header'>
                 <div>
                     <h2>{t('title')}</h2>
-                    <span>{channel?.display_name || channel?.name || ''}</span>
+                    {channelSubtitle && <span>{channelSubtitle}</span>}
                 </div>
                 {plugin.rhsTab === 'channel' && list?.can_write && (
                     <button type='button' className='shared-todo-primary' aria-label={t('addTodo')} onClick={() => dispatch(openAddForm())}>+ {t('addTodo')}</button>

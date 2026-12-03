@@ -1,4 +1,5 @@
 import type {Todo} from './types';
+import {isActive} from './status';
 import {ancestorIds, buildTodoTree, canBeSubtaskOf, descendantIds, flattenTodoTree, level, subtreeHeight} from './tree';
 
 const todo = (id: string, createAt: number, parentId = ''): Todo => ({
@@ -8,6 +9,7 @@ const todo = (id: string, createAt: number, parentId = ''): Todo => ({
     message: id,
     creator_id: 'user-1',
     status: 'open',
+    revision: 1,
     create_at: createAt,
     update_at: createAt,
     can_delete: false,
@@ -66,7 +68,7 @@ describe('canBeSubtaskOf', () => {
         // A (open) > B (done) > C (open): with completed todos hidden, C looks like a root.
         const full = [todo('a', 1), {...todo('b', 2, 'a'), status: 'done' as const}, todo('c', 3, 'b')];
         expect(canBeSubtaskOf(full, 'a', 'c')).toBe(false);
-        const visible = full.filter((candidate) => candidate.status === 'open');
+        const visible = full.filter(isActive);
         expect(canBeSubtaskOf(visible, 'a', 'c')).toBe(true);
     });
 

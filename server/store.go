@@ -3,7 +3,9 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"math/rand/v2"
 	"strconv"
+	"time"
 
 	"github.com/pkg/errors"
 )
@@ -26,6 +28,15 @@ const (
 
 // errStoreContention is returned when an update kept losing the compare-and-set race.
 var errStoreContention = errors.New("the todo list is being changed by someone else, try again")
+
+// contentionPause is called before each attempt of a compare-and-set loop. From the second
+// attempt on it waits a little, longer each time and randomized, so that writers that just
+// collided do not collide again in lockstep (agents often change one list at once).
+func contentionPause(attempt int) {
+	if attempt > 0 {
+		time.Sleep(time.Duration(rand.Int64N(int64(attempt) * int64(5*time.Millisecond)))) //nolint:gosec // jitter
+	}
+}
 
 // AssignmentRef points at an open todo assigned to a user.
 type AssignmentRef struct {
@@ -71,18 +82,21 @@ func (s *Store) getChannelTodos(channelID string) (*ChannelTodos, []byte, error)
 	return list, raw, nil
 }
 
-// UpdateChannelTodos applies fn to the channel's list and stores the result atomically,
-// retrying on concurrent modification. fn may be called more than once and must not have
-// side effects outside the list. If fn returns an error nothing is stored.
+// UpdateChannelTodos applies fn to the channel's list and stores the result atomically as the
+// list's next revision, retrying on concurrent modification. fn may be called more than once
+// and must not have side effects outside the list. If fn returns an error nothing is stored,
+// and the list fn last worked on is returned with it.
 func (s *Store) UpdateChannelTodos(channelID string, fn func(*ChannelTodos) error) (*ChannelTodos, error) {
 	for i := 0; i < storeRetries; i++ {
+		contentionPause(i)
 		list, raw, err := s.getChannelTodos(channelID)
 		if err != nil {
 			return nil, err
 		}
 		if err = fn(list); err != nil {
-			return nil, err
+			return list, err
 		}
+		list.Rev++
 		updated, err := json.Marshal(list)
 		if err != nil {
 			return nil, errors.Wrap(err, "failed to encode channel todos")
@@ -152,6 +166,7 @@ func (s *Store) putAssignmentIndex(userID string, read *assignmentIndex, raw []b
 // UpdateAssignments applies fn to the user's assignment index and stores it atomically.
 func (s *Store) UpdateAssignments(userID string, fn func([]AssignmentRef) []AssignmentRef) error {
 	for i := 0; i < storeRetries; i++ {
+		contentionPause(i)
 		index, raw, err := s.getAssignmentIndex(userID)
 		if err != nil {
 			return err
@@ -192,6 +207,7 @@ func (s *Store) SyncAssignments(userID, channelID string, todoIDs ...string) err
 		return nil
 	}
 	for i := 0; i < storeRetries; i++ {
+		contentionPause(i)
 		index, raw, err := s.getAssignmentIndex(userID)
 		if err != nil {
 			return err

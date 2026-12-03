@@ -3,19 +3,19 @@ import React, {useEffect, useRef, useState} from 'react';
 import {ApiClient} from '../client';
 import type {Translator} from '../i18n';
 import {displayName} from '../selectors';
-import type {UserProfile} from '../types';
+import type {Member} from '../types';
 
 interface Props {
     channelId: string;
     client: ApiClient;
     t: Translator;
-    onSelect: (user: UserProfile | undefined) => void;
+    onSelect: (user: Member | undefined) => void;
     onClose: () => void;
 }
 
 export function AssigneePicker({channelId, client, t, onSelect, onClose}: Props): React.ReactElement {
     const [term, setTerm] = useState('');
-    const [members, setMembers] = useState<UserProfile[]>([]);
+    const [members, setMembers] = useState<Member[]>([]);
     const [active, setActive] = useState(0);
     const [error, setError] = useState('');
     const inputRef = useRef<HTMLInputElement>(null);
@@ -44,7 +44,7 @@ export function AssigneePicker({channelId, client, t, onSelect, onClose}: Props)
         };
     }, [channelId, client, term]);
 
-    const options: Array<UserProfile | undefined> = [undefined, ...members];
+    const options: Array<Member | undefined> = [undefined, ...members];
     const choose = (index: number) => {
         onSelect(options[index]);
         onClose();
@@ -85,7 +85,12 @@ export function AssigneePicker({channelId, client, t, onSelect, onClose}: Props)
                         onMouseEnter={() => setActive(index)}
                         onClick={() => choose(index)}
                     >
-                        {user ? `${displayName(user, t('someone'))} (@${user.username})` : t('nobody')}
+                        {user ? (
+                            <>
+                                <span>{displayName(user, t('someone'))} (@{user.username})</span>
+                                {user.is_bot && <span className='shared-todo-bot-tag'>{t('bot')}</span>}
+                            </>
+                        ) : t('nobody')}
                     </button>
                 ))}
             </div>

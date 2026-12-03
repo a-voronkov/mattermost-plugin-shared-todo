@@ -4,9 +4,11 @@ name: ci
 # and 19), both release bundles, and an end-to-end check of each bundle on real Mattermost
 # servers. The release workflow runs it too, so nothing is published untested.
 on:
-  # Pull requests run it for their branches; main runs it again after each merge.
+  # Pull requests run it for their branches; main runs it again after each merge. wip/**
+  # branches run it before a pull request exists, so work in progress is verified in the
+  # cloud rather than on a workstation.
   push:
-    branches: [main]
+    branches: [main, 'wip/**']
   pull_request:
   workflow_call:
     inputs:

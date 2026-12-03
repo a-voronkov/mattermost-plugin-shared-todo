@@ -1,6 +1,6 @@
 import {initialState, reducer} from './reducer';
 import {channelReceived, openAddForm, setShowCompleted, todoUpserted} from './actions';
-import type {Todo, TodoListResponse} from './types';
+import type {AssignedTodo, Todo, TodoListResponse} from './types';
 
 const openTodo: Todo = {
     id: 'todo-1',
@@ -9,6 +9,7 @@ const openTodo: Todo = {
     creator_id: 'user-1',
     assignee_id: '',
     status: 'open',
+    revision: 1,
     create_at: 100,
     update_at: 100,
     can_delete: true,
@@ -18,6 +19,7 @@ const openTodo: Todo = {
 
 const response: TodoListResponse = {
     channel_id: 'channel-1',
+    revision: 1,
     todos: [openTodo],
     open_count: 1,
     done_count: 0,
@@ -46,6 +48,30 @@ describe('reducer', () => {
         const doneTodo = {...openTodo, status: 'done' as const, completed_at: 200, completed_by: 'user-2'};
         const state = reducer(loaded, todoUpserted(doneTodo, true));
         expect(state.channels['channel-1']?.todos[0]).toEqual(doneTodo);
+    });
+
+    it('keeps active statuses assigned and counts cancelled as closed', () => {
+        const loaded = reducer(initialState, channelReceived(response));
+        const assignedTodo: AssignedTodo = {
+            ...openTodo,
+            channel_display_name: 'Town Square',
+            channel_name: 'town-square',
+            channel_type: 'O',
+            team_name: 'core',
+            can_write: true,
+        };
+        const loadedWithAssigned = {...loaded, assigned: {...loaded.assigned, todos: [assignedTodo], loaded: true}};
+        const blocked = {...openTodo, status: 'blocked' as const, revision: 2};
+        const activeState = reducer(loadedWithAssigned, todoUpserted(blocked, false));
+        expect(activeState.channels['channel-1']).toMatchObject({open_count: 1, done_count: 0});
+        expect(activeState.channels['channel-1']?.todos).toEqual([blocked]);
+        expect(activeState.assigned.todos[0]).toMatchObject({id: 'todo-1', status: 'blocked'});
+
+        const cancelled = {...blocked, status: 'cancelled' as const, revision: 3};
+        const closedState = reducer(activeState, todoUpserted(cancelled, false));
+        expect(closedState.channels['channel-1']).toMatchObject({open_count: 0, done_count: 1});
+        expect(closedState.channels['channel-1']?.todos).toEqual([]);
+        expect(closedState.assigned.todos).toEqual([]);
     });
 
     it('keeps subtask and auto-completion fields when a todo is upserted', () => {

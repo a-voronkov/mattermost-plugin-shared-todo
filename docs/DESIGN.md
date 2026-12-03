@@ -5,8 +5,11 @@ but todos are **shared per channel** instead of personal:
 
 - Every channel, private channel, DM and group DM has its own todo list. Every
   member of the channel sees the same list and the same statuses.
-- A todo can be assigned to one member of the channel, or to nobody.
-- Completed todos are kept and can be shown ("Show completed") and reopened.
+- A todo can be assigned to one member of the channel — a person or a bot — or to nobody.
+- Todos have a status: open (planned), in progress, blocked (with a reason), done or
+  cancelled. Closed todos (done, cancelled) are kept and can be shown and reopened.
+- Agents (bots with their own tokens) use the same REST API as the web app, with batches,
+  idempotent retries, optimistic concurrency and a per-todo history.
 
 The plugin is released as **two bundles built from one source tree**:
 
@@ -35,15 +38,37 @@ type Todo struct {
     ReplyToThread bool   `json:"reply_to_thread,omitempty"` // bot replies in the post's thread on changes
     CreatorID     string `json:"creator_id"`
     AssigneeID    string `json:"assignee_id,omitempty"` // "" = unassigned
-    Status        string `json:"status"`                // "open" | "done"
+    Status        string `json:"status"`                // "open" | "in_progress" | "blocked" | "done" | "cancelled"
     AutoComplete  bool   `json:"auto_complete,omitempty"`  // complete when all subtasks are done
     AutoCompleted bool   `json:"auto_completed,omitempty"` // was completed by AutoComplete, not by a person
-    CreateAt      int64  `json:"create_at"`             // ms
+    BlockedReason string `json:"blocked_reason,omitempty"` // required when blocked, 1..1000 chars
+    Result        string `json:"result,omitempty"`         // outcome or a link to it, 0..4000 chars
+    ExternalRef   string `json:"external_ref,omitempty"`   // caller's id, unique in the channel, 0..256 chars
+    CreateAt      int64  `json:"create_at"`                // ms
     UpdateAt      int64  `json:"update_at"`
-    CompletedAt   int64  `json:"completed_at,omitempty"`
+    CompletedAt   int64  `json:"completed_at,omitempty"`   // when it was closed (done or cancelled)
     CompletedBy   string `json:"completed_by,omitempty"`
+    Revision      int64  `json:"revision"`                 // +1 on every change, automatic ones included
+    UpdatedBy     string `json:"updated_by,omitempty"`     // actor of the last change
 }
 ```
+
+### Statuses
+
+*Active* statuses are `open`, `in_progress` and `blocked`; *closed* ones are `done` and
+`cancelled`. Active todos are what the list shows by default, what "Assigned to me", the
+daily summary and `/todo mine` contain, and what the limit of 1000 open todos per channel
+counts. Closed todos are what "Show closed" and `include_done=true` add, what `done_count`
+counts and what `MaxDoneTodosPerChannel` prunes. `blocked_reason` is required for
+`blocked` and cleared by any other status.
+
+### Revisions
+
+Every stored change of a todo gives it the next `revision` (a created todo has revision 1),
+sets `update_at` and `updated_by` — also when the change was automatic (a parent completed
+by `auto_complete`, subtasks moved up after a delete). Every write of a channel's list gives
+the list the next channel revision (`revision` in list responses, `channel_revision` in
+events). Todos stored before revisions existed have revision 0.
 
 ### Subtasks
 
@@ -51,83 +76,179 @@ Todos of a channel form trees through `parent_id`:
 
 - A parent is always a todo of the same channel; no cycles; at most 10 levels
   (a root todo is level 1).
+- **Cancelled subtasks do not count**: not in `subtask_count`/`subtask_done_count`, and
+  not for `auto_complete`.
 - `auto_complete` ("Close when all subtasks are done") is a per-todo flag. When it is
-  set and the todo has at least one subtask:
-  - the todo completes automatically as soon as all its direct subtasks are done
+  set and the todo has at least one subtask that is not cancelled:
+  - the todo completes automatically as soon as all its counted direct subtasks are done
     (`completed_by` = the user whose action finished the last subtask,
-    `auto_completed` = true); this cascades up the tree;
-  - an auto-completed todo reopens automatically when one of its subtasks is reopened,
-    an open subtask is added or moved under it; this also cascades up;
-  - a todo completed by a person is never reopened automatically;
+    `auto_completed` = true); this cascades up the tree; an `in_progress` or `blocked`
+    parent completes like an `open` one;
+  - an auto-completed todo reopens automatically when one of its counted subtasks becomes
+    active again (reopened, added, moved under it); this also cascades up;
+  - a todo whose subtasks are all cancelled is left as it is, a todo completed by a person
+    is never reopened automatically, and a cancelled todo is never changed automatically;
   - turning the flag on applies it at once (all subtasks done → completes now);
     turning it off keeps the current status and clears `auto_completed`.
 - Deleting a todo moves its subtasks up to its parent (they are not deleted).
-- Moving a todo (`/parent`) re-evaluates both the old and the new parent.
-- Completed todos that are still part of a tree in use (they have subtasks, or
-  their parent is open) are never pruned by `MaxDoneTodosPerChannel`.
-- Responses carry `subtask_count` and `subtask_done_count` (direct subtasks) for
-  every todo, so clients can show progress and decide whether to offer the
-  `auto_complete` checkbox even when completed subtasks are not loaded.
+- Moving a todo (`set_parent`) re-evaluates both the old and the new parent.
+- Closed todos that are still part of a tree in use (they have subtasks, or their parent
+  is active) are never pruned by `MaxDoneTodosPerChannel`.
 
-Storage is the plugin KV store:
+### Storage (plugin KV store)
 
-- `ch_<channelID>` — JSON `{"todos": [Todo…]}`, every todo of the channel. Open
-  todos newest first; done todos are kept up to the `MaxDoneTodosPerChannel`
-  setting (oldest completed are pruned). Updated with `KVCompareAndSet` and retries.
-- `asg_<userID>` — JSON `[{"channel_id","todo_id"}…]`, an index of the open todos
-  assigned to the user, for the "Assigned to me" view and the daily summary. It is
-  best-effort: readers resolve each ref against `ch_<channelID>` and drop stale ones.
+- `ch_<channelID>` — JSON `{"rev": n, "todos": [Todo…]}`, every todo of the channel. Active
+  todos newest first; closed todos are kept up to the `MaxDoneTodosPerChannel` setting
+  (oldest closed are pruned). Updated with `KVCompareAndSet` and retries, at most 4 MiB.
+- `asg_<userID>` — JSON `{"rev": n, "refs": [{"channel_id","todo_id"}…]}`, an index of the
+  active todos assigned to the user, for "Assigned to me" and the daily summary. Readers
+  resolve each ref against `ch_<channelID>` and drop stale ones.
+- `hist_<todoID>` — JSON `{"channel_id", "entries": [HistoryEntry…]}`, at most 200 entries
+  (oldest dropped). It expires 30 days after the todo is deleted or pruned.
+- `idem_<hash>` — the state of an `Idempotency-Key` (see below), expires after 24 hours.
 - `reminder_<userID>`, `reminder_enabled_<userID>` — daily summary bookkeeping (as upstream).
 
 ## Permissions
 
-All checks are server-side, per request, for the user in `Mattermost-User-ID`.
+All checks are server-side, per request, for the user in `Mattermost-User-ID` — a person's
+session or a bot's access token alike.
 
-- **Read** a channel's list: `HasPermissionToChannel(user, channel, read_channel)`.
-- **Write** (create, edit, assign, complete, reopen): read permission **and**
+- **Read** a channel's list, a tree, a todo's history: `HasPermissionToChannel(user, channel, read_channel)`.
+- **Write** (create, edit, assign, set status, move): read permission **and**
   `create_post` in the channel, and the channel is not archived.
 - **Delete**: write permission **and** one of: the user is the todo's creator; the
   channel is a DM/GM; the user is a channel admin or system admin
   (`manage_channel_roles` in the channel or `manage_system`).
-- **Assignee** must be a current member of the channel, not a bot, not deactivated.
+- **Assignee** must be a current member of the channel and not deactivated: a person or a
+  bot, except the plugin's own bot `shared-todo`.
 
 ## REST API
 
 Base: `/plugins/com.github.a-voronkov.shared-todo/api/v1`. All requests are
 authenticated by Mattermost (`Mattermost-User-ID` header); the webapp must send
 `X-Requested-With: XMLHttpRequest` and the CSRF header (`X-CSRF-Token` from the
-`MMCSRF` cookie) on non-GET requests. Errors: non-2xx with body `{"error": "<message>"}`.
-Statuses: 400 bad input, 401 no `Mattermost-User-ID`, 403 no permission, 404 unknown
-channel/todo (also for a channel the user cannot read, so its existence is not
-revealed), 409 a limit was reached (too many open todos, the channel's stored list
-would exceed 4 MiB) or concurrent writers kept winning the race (retry), 500 otherwise.
+`MMCSRF` cookie) on non-GET requests. Bots call it with `Authorization: Bearer <token>`.
+
+**Errors**: non-2xx with body
+`{"error": "<message>", "code"?: "<code>", "operation"?: <index>, "todo"?: Todo}`.
+Statuses: 400 bad input (including an unknown field in the body: a misspelled
+`expected_revision` must not silently turn the check off), 401 no `Mattermost-User-ID`,
+403 no permission, 404 unknown channel/todo (also for a channel the user cannot read, so
+its existence is not revealed), 409 a conflict (see codes; also: too many open todos, the
+channel's stored list would exceed 4 MiB), 422 an `Idempotency-Key` reused for a different
+request, 500 otherwise (also when a lookup of a user, membership or post failed, as opposed
+to finding nothing). Codes:
+
+| `code` | Status | Meaning |
+|---|---|---|
+| `revision_mismatch` | 409 | `expected_revision` is not the todo's revision; `todo` is the current todo |
+| `external_ref_exists` | 409 | a stored todo of the channel has this `external_ref`; `todo` is that todo |
+| `idempotency_key_reused` | 422 | the key was used with a different body or query |
+| `in_progress` | 409 | a request with the same key is still running |
+| `busy` | 409 | concurrent writers kept winning the race; nothing changed, retry the same request |
+
+`operation` is the index of the failing operation of a batch (absent elsewhere). The `todo`
+of an error is always the todo as stored, never as the failed batch had changed it; two
+operations of one batch giving the same `external_ref` are a 400.
 
 Every todo in a response carries extra computed fields for the requesting user:
 `"can_delete": bool`, `"subtask_count": n`, `"subtask_done_count": n`.
 
 The list is flat; clients build the tree from `parent_id`. A todo whose parent is
-not in the response (e.g. an open subtask of a completed parent while completed
-todos are hidden) is shown at the top level.
+not in the response (e.g. an active subtask of a closed parent while closed todos are
+hidden) is shown at the top level.
 
 Requests that ask for the state a todo already has (complete a done todo, reopen an
-open one, assign the current assignee, set the current parent, a `PATCH` without any
-field) succeed and change nothing: no events, no notifications.
+active one, set the current status, assign the current assignee, set the current parent,
+a `PATCH` without any field) succeed and change nothing: no new revision, no events, no
+notifications.
 
 `assign` and `parent` require their field to be present: a missing or misspelled
 field is a 400, never read as "unassign" or "make it a root todo".
 
+### Optimistic concurrency
+
+Every write of a todo accepts `expected_revision` (in the body; `?expected_revision=` for
+`DELETE`; in a batch, per operation). If the todo's revision is no longer that one, nothing
+is written and the answer is `409 revision_mismatch` with the current todo, so a caller
+never overwrites a change it has not seen.
+
+### Idempotency
+
+Every `POST`, `PATCH` and `DELETE` honours an `Idempotency-Key` header (1–255 characters),
+scoped to the user, method and path. A retry with the same key and the same body and query
+gets the recorded response again, with the header `Idempotent-Replayed: true`, instead of
+running twice. Successes are recorded for 24 hours. Errors are not: every error is answered
+before anything is stored, and its cause may go away (the bot was added to the channel
+meanwhile), so the retry runs again and the key is free for a different request. The same
+key with a different request gets `422 idempotency_key_reused`; a retry while the first
+request still runs gets `409 in_progress`. A request that has not finished after 5 minutes
+is presumed dead and a retry takes its key over, whatever its body. As a second line of
+defence, `external_ref` is unique per channel: a retried create whose first attempt was
+stored but not recorded gets `409 external_ref_exists` with the existing todo instead of a
+duplicate.
+
+### Endpoints
+
 | Method & path | Body | Response |
 |---|---|---|
-| `GET /channels/{channel_id}/todos?include_done=true\|false` | — | `{"channel_id", "todos": [Todo], "open_count": n, "done_count": n, "can_write": bool}` — open todos first (stored order, newest first), then done todos (if requested) by `completed_at` desc |
-| `POST /channels/{channel_id}/todos` | `{"message", "description"?, "assignee_id"?, "parent_id"?, "post_id"?, "reply_to_thread"?}` | `201` Todo |
-| `PATCH /channels/{channel_id}/todos/{todo_id}` | `{"message"?, "description"?, "auto_complete"?}` (absent = unchanged) | Todo |
-| `POST /channels/{channel_id}/todos/{todo_id}/parent` | `{"parent_id": "<todo id>" \| ""}` — make it a subtask of another todo of the channel, or a root todo | Todo; 400 on cycle, unknown parent or too deep |
-| `POST /channels/{channel_id}/todos/{todo_id}/assign` | `{"assignee_id": "<user id>" \| ""}` | Todo |
-| `POST /channels/{channel_id}/todos/{todo_id}/complete` | — | Todo |
-| `POST /channels/{channel_id}/todos/{todo_id}/reopen` | — | Todo |
-| `DELETE /channels/{channel_id}/todos/{todo_id}` | — | `204` |
-| `GET /channels/{channel_id}/members?term=<text>` | — | `[{"id","username","first_name","last_name","nickname"}]`, at most 50 active non-bot channel members matching `term` (the first 50 by username if empty); `first_name`/`last_name` are empty when the server's `PrivacySettings.ShowFullName` is off |
-| `GET /assigned?reminder=true\|false` | — | `{"todos": [AssignedTodo]}` — open todos assigned to the requesting user across all channels, newest first. `reminder=true` triggers the once-a-day bot summary (as upstream; client sends `X-Timezone-Offset` in minutes) |
+| `GET /channels/{channel_id}/todos?include_done=true\|false` | — | `{"channel_id", "revision", "todos": [Todo], "open_count": n, "done_count": n, "can_write": bool}` — active todos first (stored order, newest first), then closed todos (if requested) by `completed_at` desc. `open_count` counts active todos, `done_count` closed ones |
+| `GET /channels/{channel_id}/todos?external_ref=…` / `?post_id=…` | — | same shape, only the todos with that `external_ref` / created from that post, any status; 400 if both are empty |
+| `GET /channels/{channel_id}/todos/{todo_id}/tree` | — | same shape: the todo and all its descendants, any status, depth-first, siblings oldest first |
+| `GET /channels/{channel_id}/todos/{todo_id}/history` | — | `{"todo_id", "entries": [HistoryEntry]}`, newest first; readable for 30 days after the todo was deleted |
+| `POST /channels/{channel_id}/todos` | `{"message", "description"?, "assignee_id"?, "parent_id"?, "post_id"?, "reply_to_thread"?, "auto_complete"?, "status"?, "blocked_reason"?, "result"?, "external_ref"?}` | `201` Todo |
+| `POST /channels/{channel_id}/batch` | `{"operations": [Operation]}` (see below) | `{"channel_id", "revision", "refs": {ref: id}, "todos": [Todo], "deleted_ids": [id]}` |
+| `PATCH /channels/{channel_id}/todos/{todo_id}` | `{"message"?, "description"?, "auto_complete"?, "result"?, "external_ref"?, "expected_revision"?}` (absent = unchanged, `""` clears `result`/`external_ref`) | Todo |
+| `POST /channels/{channel_id}/todos/{todo_id}/status` | `{"status", "blocked_reason"?, "expected_revision"?}` | Todo |
+| `POST /channels/{channel_id}/todos/{todo_id}/complete` | `{"expected_revision"?}` or none | Todo (= status `done`) |
+| `POST /channels/{channel_id}/todos/{todo_id}/reopen` | `{"expected_revision"?}` or none | Todo (status `open` if it was closed; no change if active) |
+| `POST /channels/{channel_id}/todos/{todo_id}/parent` | `{"parent_id": "<todo id>" \| "", "expected_revision"?}` | Todo; 400 on cycle, unknown parent or too deep |
+| `POST /channels/{channel_id}/todos/{todo_id}/assign` | `{"assignee_id": "<user id>" \| "", "expected_revision"?}` | Todo |
+| `DELETE /channels/{channel_id}/todos/{todo_id}?expected_revision=n` | — | `204` |
+| `GET /channels/{channel_id}/members?term=<text>` | — | `[{"id","username","first_name","last_name","nickname","is_bot"?}]`, at most 50 active channel members matching `term` (the first 50 by username if empty), bots included except `shared-todo`; `first_name`/`last_name` are empty when the server's `PrivacySettings.ShowFullName` is off |
+| `GET /assigned?reminder=true\|false` | — | `{"todos": [AssignedTodo]}` — active todos assigned to the requesting user across all channels, newest first. `reminder=true` triggers the once-a-day bot summary (as upstream; client sends `X-Timezone-Offset` in minutes) |
+
+### Batches
+
+A batch applies up to 200 operations to one channel in **one atomic write**: either all of
+them or, on the first error, none (the error names the operation). Each operation is
+validated and applied in order against the list as the earlier ones left it.
+
+| `op` | Fields |
+|---|---|
+| `create` | `ref`?, `parent_id` \| `parent_ref`, `message`, `description`, `assignee_id`, `auto_complete`, `status` (default `open`), `blocked_reason`, `result`, `external_ref`, `post_id`, `reply_to_thread` |
+| `update` | target, `expected_revision`?, any of `message`, `description`, `auto_complete`, `result`, `external_ref` |
+| `set_status` | target, `expected_revision`?, `status`, `blocked_reason` |
+| `assign` | target, `expected_revision`?, `assignee_id` (`""` unassigns) |
+| `set_parent` | target, `expected_revision`?, `parent_id` (`""` = top level) \| `parent_ref` |
+| `delete` | target, `expected_revision`? |
+
+*target* is `todo_id`, or `todo_ref` — the `ref` of a todo created by an earlier operation
+of the batch (`parent_ref` likewise). Refs are unique in a batch, at most 64 characters.
+`expected_revision` is the revision before the batch, so it is not allowed with `todo_ref`.
+A field that does not belong to the operation is a 400, not ignored. Todos created by one
+batch get consecutive `create_at` times, so siblings keep the batch's order. A todo
+created and deleted by the same batch is as if it never existed.
+
+The response lists every todo the batch created or changed — automatic changes included —
+in their new state, and the ids of deleted todos (and of closed todos pruned meanwhile).
+
+### History
+
+```go
+type HistoryEntry struct {
+    At      int64                  `json:"at"`
+    ActorID string                 `json:"actor_id"`
+    Action  string                 `json:"action"`          // "created" | "updated" | "deleted"
+    Auto    bool                   `json:"auto,omitempty"`  // a change the actor did not ask for
+    Changes map[string]FieldChange `json:"changes,omitempty"` // field -> {"from", "to"}
+}
+```
+
+Tracked fields: `message`, `description`, `status`, `blocked_reason`, `assignee_id`,
+`parent_id`, `auto_complete`, `result`, `external_ref`. History is recorded after the list
+is stored and is best-effort: a failure is logged and never undoes the change. Pruned
+todos get a `deleted` entry with `auto`.
 
 `AssignedTodo` = Todo plus `"channel_display_name"`, `"channel_name"`,
 `"channel_type"` (`O`/`P`/`D`/`G`), `"team_name"` (empty for DM/GM) and `"can_write"`
@@ -141,29 +262,36 @@ when the todo is created from a post; clients do not send it.
 ## WebSocket events
 
 Mattermost prefixes plugin events as `custom_com.github.a-voronkov.shared-todo_<event>`.
+One event per request, however many todos it changed.
 
 | Event | Broadcast | Data | Client reaction |
 |---|---|---|---|
-| `todos_changed` | channel members (`WebsocketBroadcast.ChannelId`) | `{"channel_id"}` | refetch that channel's list if it is displayed |
-| `assigned_changed` | one user (`UserId`) | `{}` | refetch "Assigned to me" if it is loaded. Sent to the assignees of a changed todo, of todos whose status flipped with it, and of its parents (before and after a move), whose subtask progress changed |
+| `todos_changed` | channel members (`WebsocketBroadcast.ChannelId`) | `{"channel_id", "channel_revision": n, "actor_id", "todo_ids", "deleted_ids", "revisions"}` — `todo_ids` (created and changed) and `deleted_ids` (deleted and pruned) are comma-separated, `revisions` is a JSON object `{id: revision}` encoded as a string (plugin events carry only strings and numbers) | refetch that channel's list (or just the changed todos) if it is displayed; a gap in `channel_revision` means events were missed |
+| `assigned_changed` | one user (`UserId`) | `{}` | refetch "Assigned to me" if it is loaded. Sent to the assignees, before and after, of every created, changed or deleted todo and of its parents, whose subtask progress changed |
 
 ## Notifications (bot `shared-todo`)
 
+One request sends each recipient **at most one message per kind**: a batch that assigns
+someone five todos sends one "assigned you 5 todos" DM listing them, and a thread gets one
+reply per kind. A message lists as many todos as fit well within Mattermost's post size
+limit and says how many more there are; every bot post is cut to the limit as a last guard.
+
 - Assigning a todo to someone other than yourself (on create or reassign) sends the
   assignee a DM: who assigned it, the message, a link to the channel and, if any, the
-  permalink. Controlled by the `NotifyAssignee` setting (default on).
+  permalink. Controlled by the `NotifyAssignee` setting (default on). Bots get them too.
 - Unassigning someone (reassign / unassign) sends them a short DM, under the same
-  setting. (Re)assigning a completed todo sends no DMs.
-- When someone other than its creator completes a todo (directly, or automatically because
-  they finished its last subtask), the creator gets a DM.
+  setting. (Re)assigning a closed todo sends no DMs.
+- When someone other than its creator completes, cancels or blocks a todo (directly, or
+  automatically because they finished its last subtask), the creator gets a DM; the
+  blocked one includes the reason. Moving between `open` and `in_progress` sends nothing.
 - DMs go only to users who can still read the channel (a creator or former assignee may
   have left it).
 - If `reply_to_thread` is set, the bot replies in the original post's thread when
-  the todo is created, completed, reopened or deleted — unless the thread has been
-  moved to another channel since.
+  the todo is created, completed, cancelled, reopened or deleted — unless the thread has
+  been moved to another channel since.
 - Bot posts never mention anyone: an `@` in a quoted todo or the actor's name is
   followed by a zero-width space, so `@channel` or `@user` in a todo does not notify.
-- Daily summary of open assigned todos, as upstream, toggled per user with
+- Daily summary of active assigned todos, as upstream, toggled per user with
   `/todo settings summary on|off` (default on).
 
 Bot messages are English or Russian according to the recipient's Mattermost locale.
@@ -171,18 +299,19 @@ Bot messages are English or Russian according to the recipient's Mattermost loca
 ## Slash command `/todo` (works in the current channel)
 
 ```text
-/todo                          list open todos of this channel
-/todo list [all]               the same; "all" also lists completed ones
-/todo add [@user] <message>    add a todo, optionally assigned to a channel member
-/todo mine                     open todos assigned to me, across channels
+/todo                          list active todos of this channel
+/todo list [all]               the same; "all" also lists closed ones
+/todo add [@user] <message>    add a todo, optionally assigned to a channel member (or bot)
+/todo mine                     active todos assigned to me, across channels
 /todo settings summary on|off  daily summary of my assigned todos
 /todo help
 ```
 
-Replies are ephemeral. In `/todo add @name …` the name ends at any whitespace and
-trailing `.,:;!?` are ignored; if no user has that name, nothing is added and the
-reply says so (write `\@` to start a todo with a literal `@`). Listings show at most
-50 lines of 200 characters each and say how many more there are.
+Replies are ephemeral. Listings mark todos in progress and blocked ones (with the reason),
+and closed ones as completed or cancelled by whom. In `/todo add @name …` the name ends at
+any whitespace and trailing `.,:;!?` are ignored; if no user has that name, nothing is
+added and the reply says so (write `\@` to start a todo with a literal `@`). Listings show
+at most 50 lines of 200 characters each and say how many more there are.
 
 ## Plugin settings (System Console)
 
@@ -192,16 +321,21 @@ reply says so (write `\@` to start a todo with a literal `@`). Listings show at 
 ## Webapp
 
 - Right-hand sidebar "Todos", opened from the channel header button, the app bar
-  icon, and the post menu action "Add todo" (prefills the message from the post).
+  icon, and the post menu action "Add todo" (prefills the message from the post). The
+  subtitle names the channel as people see it: the other person's `@username` in a DM,
+  never the DM channel's internal name.
 - Two tabs: **Channel** (the current channel's list; follows channel switches) and
   **Assigned to me** (across channels, grouped by channel, click opens the channel).
-- Channel tab: open todos; a "Show completed (N)" toggle (remembered in
-  `localStorage`) shows done todos struck through with who/when completed, and a
-  checkbox to reopen them.
-- Each todo: checkbox (complete/reopen), markdown message and description (host
-  `window.PostUtils`), permalink, assignee chip (avatar + name, click to reassign),
-  "created by … · date", menu: Edit, Assign…, Unassign, Add subtask, Make subtask of…,
-  Move to top level (if it has a parent), Delete (only if `can_delete`).
+- Channel tab: active todos; a "Show closed (N)" toggle (remembered in
+  `localStorage`) shows done and cancelled todos struck through with who/when closed them.
+- Each todo: a status chip that opens a menu of the five statuses (choosing "Blocked"
+  asks for the reason), markdown message and description (host `window.PostUtils`), the
+  blocked reason and the result, permalink, assignee chip (avatar + name, a BOT tag for
+  bots, click to reassign), "created by … · date", menu: Edit, Assign…, Unassign, Add
+  subtask, Make subtask of…, Move to top level (if it has a parent), Delete (only if
+  `can_delete`).
+- Edit sends `expected_revision`; if the todo changed meanwhile, the form closes with
+  "This todo was changed meanwhile; showing the current version" and the list refreshes.
 - Subtasks: rendered as an indented tree under their parent (subtasks oldest first),
   with a collapse/expand toggle and a "done/total" progress badge
   (`subtask_done_count`/`subtask_count`) on parents. "Add subtask" opens the add

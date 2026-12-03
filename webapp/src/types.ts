@@ -1,6 +1,6 @@
 import type React from 'react';
 
-export type TodoStatus = 'open' | 'done';
+export type TodoStatus = 'open' | 'in_progress' | 'blocked' | 'done' | 'cancelled';
 
 export interface Todo {
     id: string;
@@ -14,6 +14,11 @@ export interface Todo {
     creator_id: string;
     assignee_id?: string;
     status: TodoStatus;
+    revision: number;
+    updated_by?: string;
+    blocked_reason?: string;
+    result?: string;
+    external_ref?: string;
     auto_complete?: boolean;
     auto_completed?: boolean;
     create_at: number;
@@ -35,6 +40,7 @@ export interface AssignedTodo extends Todo {
 
 export interface TodoListResponse {
     channel_id: string;
+    revision: number;
     todos: Todo[];
     open_count: number;
     done_count: number;
@@ -50,7 +56,10 @@ export interface UserProfile {
     last_name: string;
     nickname: string;
     locale?: string;
+    is_bot?: boolean;
 }
+
+export type Member = UserProfile;
 
 export interface Channel {
     id: string;
@@ -120,6 +129,8 @@ export interface UpdateTodoInput {
     message?: string;
     description?: string;
     auto_complete?: boolean;
+    result?: string;
+    expected_revision?: number;
 }
 
 export interface Registry {
