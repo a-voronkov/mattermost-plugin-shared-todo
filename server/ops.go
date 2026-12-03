@@ -52,6 +52,8 @@ type Operation struct {
 	ExternalRef   *string `json:"external_ref,omitempty"`
 	PostID        string  `json:"post_id,omitempty"`
 	ReplyToThread bool    `json:"reply_to_thread,omitempty"`
+	// CreatorID names the user a bot creates the todo for; see checkOnBehalf.
+	CreatorID string `json:"creator_id,omitempty"`
 
 	// present names the fields the operation's JSON had (see UnmarshalJSON); nil for an
 	// operation built in code.
@@ -71,7 +73,7 @@ func fieldSet(names ...string) map[string]bool {
 // to be applied.
 var allowedFields = map[string]map[string]bool{
 	opCreate: fieldSet("ref", "parent_id", "parent_ref", "message", "description", "assignee_id",
-		"auto_complete", "status", "blocked_reason", "result", "external_ref", "post_id", "reply_to_thread"),
+		"auto_complete", "status", "blocked_reason", "result", "external_ref", "post_id", "reply_to_thread", "creator_id"),
 	opUpdate:    fieldSet("todo_id", "todo_ref", "expected_revision", "message", "description", "auto_complete", "result", "external_ref"),
 	opSetStatus: fieldSet("todo_id", "todo_ref", "expected_revision", "status", "blocked_reason"),
 	opAssign:    fieldSet("todo_id", "todo_ref", "expected_revision", "assignee_id"),
@@ -135,6 +137,7 @@ func (op *Operation) setFields() []string {
 	add("external_ref", op.ExternalRef != nil)
 	add("post_id", op.PostID != "")
 	add("reply_to_thread", op.ReplyToThread)
+	add("creator_id", op.CreatorID != "")
 	return names
 }
 
@@ -163,11 +166,12 @@ type preparedOp struct {
 	blockedReason string
 	post          *model.Post
 	permalink     string
+	creatorID     string // create: the todo's creator when a bot creates it for someone, else ""
 }
 
 // prepare validates a batch against everything that does not depend on the channel's list,
 // which is checked when the batch is applied. Errors name the failing operation.
-func (s *Service) prepare(channel *model.Channel, ops []Operation) ([]*preparedOp, error) {
+func (s *Service) prepare(actorID string, channel *model.Channel, ops []Operation) ([]*preparedOp, error) {
 	if len(ops) == 0 {
 		return nil, badRequest("the batch has no operations")
 	}
@@ -175,19 +179,25 @@ func (s *Service) prepare(channel *model.Channel, ops []Operation) ([]*preparedO
 		return nil, badRequest(fmt.Sprintf("a batch may have at most %d operations", maxBatchOperations))
 	}
 	refs := map[string]bool{}
-	checked := map[string]error{}
-	checkAssignee := func(id string) error {
-		if err, ok := checked[id]; ok {
+	cached := func(check func(string) error) func(string) error {
+		checked := map[string]error{}
+		return func(id string) error {
+			if err, ok := checked[id]; ok {
+				return err
+			}
+			err := check(id)
+			checked[id] = err
 			return err
 		}
-		err := s.checkAssignee(channel, id)
-		checked[id] = err
-		return err
+	}
+	checks := opChecks{
+		assignee: cached(func(id string) error { return s.checkAssignee(channel, id) }),
+		creator:  cached(func(id string) error { return s.checkOnBehalf(actorID, channel, id) }),
 	}
 
 	prepared := make([]*preparedOp, len(ops))
 	for i := range ops {
-		p, err := s.prepareOp(channel, &ops[i], refs, checkAssignee)
+		p, err := s.prepareOp(channel, &ops[i], refs, checks)
 		if err != nil {
 			return nil, atOperation(i, err)
 		}
@@ -200,7 +210,14 @@ func (s *Service) prepare(channel *model.Channel, ops []Operation) ([]*preparedO
 	return prepared, nil
 }
 
-func (s *Service) prepareOp(channel *model.Channel, op *Operation, refs map[string]bool, checkAssignee func(string) error) (*preparedOp, error) {
+// opChecks are the lookups prepareOp needs, cached across the operations of a batch.
+type opChecks struct {
+	assignee func(id string) error
+	// creator checks a creator_id other than the actor's own.
+	creator func(id string) error
+}
+
+func (s *Service) prepareOp(channel *model.Channel, op *Operation, refs map[string]bool, checks opChecks) (*preparedOp, error) {
 	allowed, known := allowedFields[op.Op]
 	if !known {
 		return nil, badRequest(fmt.Sprintf("unknown operation %q; use create, update, set_status, assign, set_parent or delete", op.Op))
@@ -228,7 +245,7 @@ func (s *Service) prepareOp(channel *model.Channel, op *Operation, refs map[stri
 		return nil, err
 	}
 	if op.AssigneeID != nil && *op.AssigneeID != "" {
-		if err = checkAssignee(*op.AssigneeID); err != nil {
+		if err = checks.assignee(*op.AssigneeID); err != nil {
 			return nil, err
 		}
 	}
@@ -247,6 +264,12 @@ func (s *Service) prepareOp(channel *model.Channel, op *Operation, refs map[stri
 		}
 		if p.blockedReason, err = validateStatus(p.status, op.BlockedReason); err != nil {
 			return nil, err
+		}
+		if op.CreatorID != "" {
+			if err = checks.creator(op.CreatorID); err != nil {
+				return nil, err
+			}
+			p.creatorID = op.CreatorID
 		}
 		if op.PostID != "" {
 			post, appErr := s.api.GetPost(op.PostID)
@@ -531,8 +554,8 @@ func (ch *change) applyOp(op *preparedOp, actorID string, moderator bool) error 
 		list.Reconcile(oldParentID, true, ch.now, actorID)
 		list.Reconcile(todo.ID, false, ch.now, actorID)
 	case opDelete:
-		if !moderator && todo.CreatorID != actorID {
-			return forbidden("only the creator of a todo or a channel admin can delete it")
+		if !moderator && !todo.createdBy(actorID) {
+			return forbidden("only the creator of a todo, the bot that created it for them, or a channel admin can delete it")
 		}
 		if ch.isCreated(id) {
 			// Created and deleted by the same batch: as if it never existed.
@@ -586,6 +609,9 @@ func (ch *change) create(op *preparedOp, actorID string) error {
 		AssigneeID:  deref(op.AssigneeID),
 		Status:      StatusOpen,
 		CreateAt:    ch.nextCreateAt,
+	}
+	if op.creatorID != "" && op.creatorID != actorID {
+		todo.CreatorID, todo.CreatedVia = op.creatorID, actorID
 	}
 	ch.nextCreateAt++
 	if op.AutoComplete != nil {
@@ -682,7 +708,7 @@ func (s *Service) run(userID, channelID string, ops []Operation) (*model.Channel
 	if err != nil {
 		return nil, nil, err
 	}
-	prepared, err := s.prepare(channel, ops)
+	prepared, err := s.prepare(userID, channel, ops)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -705,7 +731,7 @@ func (s *Service) single(userID, channelID string, op Operation, onlyIfClosed bo
 	if err != nil {
 		return nil, err
 	}
-	prepared, err := s.prepare(channel, []Operation{op})
+	prepared, err := s.prepare(userID, channel, []Operation{op})
 	if err != nil {
 		return nil, withoutOperation(err)
 	}

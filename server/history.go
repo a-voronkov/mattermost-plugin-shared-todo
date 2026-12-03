@@ -61,6 +61,9 @@ var trackedFields = []struct {
 	{"auto_complete", func(t *Todo) any { return t.AutoComplete }},
 	{"result", func(t *Todo) any { return t.Result }},
 	{"external_ref", func(t *Todo) any { return t.ExternalRef }},
+	// Set once, on creation; recorded so that a todo a bot created for someone says so.
+	{"creator_id", func(t *Todo) any { return t.CreatorID }},
+	{"created_via", func(t *Todo) any { return t.CreatedVia }},
 }
 
 // historyChanges returns the tracked fields that differ between before and after. A nil

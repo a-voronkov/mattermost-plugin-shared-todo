@@ -32,6 +32,12 @@ const (
 	MaxOpenTodosPerChannel = 1000
 	// MaxTreeDepth bounds how many levels a tree of subtasks may have (a root todo is level 1).
 	MaxTreeDepth = 10
+	// MaxCommentLength is the maximum length, in characters, of a comment.
+	MaxCommentLength = 4000
+	// MaxCommentsPerTodo bounds the comments of one todo.
+	MaxCommentsPerTodo = 500
+	// MaxPageSize bounds the limit of a paginated list.
+	MaxPageSize = 200
 )
 
 // Todo is one item of a channel's shared todo list. Todos of a channel form a forest through
@@ -46,8 +52,11 @@ type Todo struct {
 	PostPermalink string `json:"post_permalink,omitempty"`
 	ReplyToThread bool   `json:"reply_to_thread,omitempty"`
 	CreatorID     string `json:"creator_id"`
-	AssigneeID    string `json:"assignee_id,omitempty"`
-	Status        string `json:"status"`
+	// CreatedVia is the bot that created the todo on behalf of CreatorID; "" when the creator
+	// created it themselves.
+	CreatedVia string `json:"created_via,omitempty"`
+	AssigneeID string `json:"assignee_id,omitempty"`
+	Status     string `json:"status"`
 	// AutoComplete: the todo completes itself when all its subtasks are done.
 	AutoComplete bool `json:"auto_complete,omitempty"`
 	// AutoCompleted: the todo was completed by AutoComplete, not by a person, so it reopens
@@ -65,6 +74,9 @@ type Todo struct {
 	// pass it back as expected_revision to make sure they change what they have seen.
 	Revision  int64  `json:"revision"`
 	UpdatedBy string `json:"updated_by,omitempty"`
+	// CommentCount is the number of the todo's comments. Comments are not part of the todo's
+	// content: adding one changes neither Revision nor UpdateAt (see comments.go).
+	CommentCount int `json:"comment_count,omitempty"`
 }
 
 // validStatus reports whether status is one of the known statuses.
@@ -85,6 +97,12 @@ func isActiveStatus(status string) bool {
 // be done; done and cancelled todos are closed.
 func (t *Todo) IsOpen() bool {
 	return isActiveStatus(t.Status)
+}
+
+// createdBy reports whether the user created the todo: as its creator, or as the bot that
+// created it for the creator.
+func (t *Todo) createdBy(userID string) bool {
+	return userID != "" && (t.CreatorID == userID || t.CreatedVia == userID)
 }
 
 // Clone returns a copy of the todo.
@@ -400,6 +418,91 @@ func (c *ChannelTodos) Ordered(includeDone bool) []*Todo {
 	}
 	sort.SliceStable(done, func(i, j int) bool { return done[i].CompletedAt > done[j].CompletedAt })
 	return append(result, done...)
+}
+
+// page is a slice of a list view: limit < 0 means all units from offset on.
+type page struct {
+	offset, limit int
+}
+
+// bounds returns the [from, to) range of the page within n units.
+func (p page) bounds(n int) (from, to int) {
+	from = min(p.offset, n)
+	to = n
+	if p.limit >= 0 {
+		to = min(from+p.limit, n)
+	}
+	return from, to
+}
+
+// ActivePage returns a page of the active todos, by tree: a unit is a top-level active todo
+// (one whose parent is not an active todo), newest first, followed by all its active
+// descendants, depth-first and siblings oldest first, as the panel shows them. total is the
+// number of units. A page never cuts a tree in two.
+func (c *ChannelTodos) ActivePage(p page) (todos []*Todo, total int) {
+	active := map[string]bool{}
+	for _, t := range c.Todos {
+		if t.IsOpen() {
+			active[t.ID] = true
+		}
+	}
+	children := map[string][]*Todo{}
+	var roots []*Todo
+	for _, t := range c.Todos {
+		if !active[t.ID] {
+			continue
+		}
+		if t.ParentID != "" && t.ParentID != t.ID && active[t.ParentID] {
+			children[t.ParentID] = append(children[t.ParentID], t)
+		} else {
+			roots = append(roots, t)
+		}
+	}
+	seen := map[string]bool{}
+	var walk func(t *Todo, unit []*Todo) []*Todo
+	walk = func(t *Todo, unit []*Todo) []*Todo {
+		if seen[t.ID] {
+			return unit
+		}
+		seen[t.ID] = true
+		unit = append(unit, t)
+		kids := children[t.ID]
+		sort.SliceStable(kids, func(i, j int) bool { return kids[i].CreateAt < kids[j].CreateAt })
+		for _, k := range kids {
+			unit = walk(k, unit)
+		}
+		return unit
+	}
+	var units [][]*Todo
+	for _, r := range roots {
+		units = append(units, walk(r, nil))
+	}
+	// A cycle (only in corrupted data) has no root: its first todo starts a unit, so every
+	// active todo is in exactly one unit.
+	for _, t := range c.Todos {
+		if active[t.ID] && !seen[t.ID] {
+			units = append(units, walk(t, nil))
+		}
+	}
+	from, to := p.bounds(len(units))
+	for _, unit := range units[from:to] {
+		todos = append(todos, unit...)
+	}
+	return todos, len(units)
+}
+
+// ClosedPage returns a page of the closed todos, most recently closed first; total is their
+// number.
+func (c *ChannelTodos) ClosedPage(p page) (todos []*Todo, total int) {
+	var closed []*Todo
+	for _, t := range c.Todos {
+		if !t.IsOpen() {
+			closed = append(closed, t)
+		}
+	}
+	sort.SliceStable(closed, func(i, j int) bool { return closed[i].CompletedAt > closed[j].CompletedAt })
+	from, to := p.bounds(len(closed))
+	return closed[from:to], len(closed)
 }
 
 func validateMessage(message string) (string, error) {

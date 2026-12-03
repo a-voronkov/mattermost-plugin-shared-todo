@@ -121,6 +121,13 @@ func (s *Service) afterApply(actorID string, channel *model.Channel, ch *change)
 		s.indexSync(userID, channel.Id, index.byKey[userID]...)
 	}
 
+	// Comments go with their todo, whatever its stored count says (a comment may be stored
+	// before its count). A comment stored while the todo was being deleted is removed by the
+	// comment's own request, which finds the todo gone (syncCommentCount).
+	for _, t := range append(append([]*Todo{}, ch.deleted...), ch.pruned...) {
+		s.dropComments(t.ID)
+	}
+
 	s.notifier.Send(actorID, channel, s.collectNotices(ch, created, modified))
 	s.recordHistory(actorID, ch, created, modified)
 	s.publishChanges(actorID, channel, ch, created, modified)

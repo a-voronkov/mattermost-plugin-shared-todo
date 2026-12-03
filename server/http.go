@@ -47,6 +47,9 @@ func newRouter(api MattermostAPI, service *Service, store *Store, notifier *Noti
 	r.HandleFunc("/channels/{channel_id}/todos/{todo_id}/status", h.setStatus).Methods(http.MethodPost)
 	r.HandleFunc("/channels/{channel_id}/todos/{todo_id}/complete", h.complete).Methods(http.MethodPost)
 	r.HandleFunc("/channels/{channel_id}/todos/{todo_id}/reopen", h.reopen).Methods(http.MethodPost)
+	r.HandleFunc("/channels/{channel_id}/todos/{todo_id}/comments", h.comments).Methods(http.MethodGet)
+	r.HandleFunc("/channels/{channel_id}/todos/{todo_id}/comments", h.addComment).Methods(http.MethodPost)
+	r.HandleFunc("/channels/{channel_id}/todos/{todo_id}/comments/{comment_id}", h.deleteComment).Methods(http.MethodDelete)
 	r.HandleFunc("/channels/{channel_id}/members", h.members).Methods(http.MethodGet)
 	r.HandleFunc("/assigned", h.assigned).Methods(http.MethodGet)
 
@@ -166,7 +169,17 @@ func (h *httpAPI) list(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	includeDone, _ := strconv.ParseBool(q.Get("include_done"))
-	resp, err := h.service.List(userID(r), channelID, includeDone)
+	p, err := pageQuery(r)
+	if err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	status := q.Get("status")
+	if status == "" && (q.Has("limit") || q.Has("offset")) {
+		h.fail(w, r, badRequest(`a page of the list needs "status": "active" or "closed"`))
+		return
+	}
+	resp, err := h.service.ListView(userID(r), channelID, ListQuery{Status: status, IncludeDone: includeDone, Page: p})
 	h.respond(w, r, http.StatusOK, resp, err)
 }
 
@@ -330,6 +343,11 @@ func (h *httpAPI) members(w http.ResponseWriter, r *http.Request) {
 
 func (h *httpAPI) assigned(w http.ResponseWriter, r *http.Request) {
 	uid := userID(r)
+	p, err := pageQuery(r)
+	if err != nil {
+		h.fail(w, r, err)
+		return
+	}
 	todos, err := h.service.Assigned(uid)
 	if err != nil {
 		h.fail(w, r, err)
@@ -339,5 +357,59 @@ func (h *httpAPI) assigned(w http.ResponseWriter, r *http.Request) {
 		offset, _ := strconv.Atoi(r.Header.Get("X-Timezone-Offset"))
 		h.reminder.MaybeSend(uid, todos, offset)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"todos": todos})
+	from, to := p.bounds(len(todos))
+	writeJSON(w, http.StatusOK, map[string]any{"todos": todos[from:to], "total": len(todos)})
+}
+
+// pageQuery reads the optional "limit" (1..MaxPageSize) and "offset" (≥ 0) of a paginated
+// list. Without "limit" the page is everything from the offset on.
+func pageQuery(r *http.Request) (page, error) {
+	q := r.URL.Query()
+	p := page{limit: -1}
+	if q.Has("limit") {
+		n, err := strconv.Atoi(q.Get("limit"))
+		if err != nil || n < 1 || n > MaxPageSize {
+			return p, badRequest(`"limit" must be a number from 1 to ` + strconv.Itoa(MaxPageSize))
+		}
+		p.limit = n
+	}
+	if q.Has("offset") {
+		n, err := strconv.Atoi(q.Get("offset"))
+		if err != nil || n < 0 {
+			return p, badRequest(`"offset" must be a number, 0 or more`)
+		}
+		p.offset = n
+	}
+	return p, nil
+}
+
+func (h *httpAPI) comments(w http.ResponseWriter, r *http.Request) {
+	p, err := pageQuery(r)
+	if err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	vars := mux.Vars(r)
+	resp, err := h.service.Comments(userID(r), vars["channel_id"], vars["todo_id"], p)
+	h.respond(w, r, http.StatusOK, resp, err)
+}
+
+func (h *httpAPI) addComment(w http.ResponseWriter, r *http.Request) {
+	var req AddCommentRequest
+	if err := decode(r, &req); err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	vars := mux.Vars(r)
+	comment, err := h.service.AddComment(userID(r), vars["channel_id"], vars["todo_id"], req)
+	h.respond(w, r, http.StatusCreated, comment, err)
+}
+
+func (h *httpAPI) deleteComment(w http.ResponseWriter, r *http.Request) {
+	vars := mux.Vars(r)
+	if err := h.service.DeleteComment(userID(r), vars["channel_id"], vars["todo_id"], vars["comment_id"]); err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }

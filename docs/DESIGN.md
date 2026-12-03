@@ -36,7 +36,8 @@ type Todo struct {
     PostID        string `json:"post_id,omitempty"`     // post the todo was created from
     PostPermalink string `json:"post_permalink,omitempty"`
     ReplyToThread bool   `json:"reply_to_thread,omitempty"` // bot replies in the post's thread on changes
-    CreatorID     string `json:"creator_id"`
+    CreatorID     string `json:"creator_id"`            // who the todo is from
+    CreatedVia    string `json:"created_via,omitempty"` // the bot that created it for CreatorID, if any
     AssigneeID    string `json:"assignee_id,omitempty"` // "" = unassigned
     Status        string `json:"status"`                // "open" | "in_progress" | "blocked" | "done" | "cancelled"
     AutoComplete  bool   `json:"auto_complete,omitempty"`  // complete when all subtasks are done
@@ -50,16 +51,49 @@ type Todo struct {
     CompletedBy   string `json:"completed_by,omitempty"`
     Revision      int64  `json:"revision"`                 // +1 on every change, automatic ones included
     UpdatedBy     string `json:"updated_by,omitempty"`     // actor of the last change
+    CommentCount  int    `json:"comment_count,omitempty"`  // number of comments; not part of the revision
+}
+
+type Comment struct {
+    ID         string `json:"id"`
+    TodoID     string `json:"todo_id"`
+    UserID     string `json:"user_id"`               // the author
+    CreatedVia string `json:"created_via,omitempty"` // the bot that wrote it for UserID, if any
+    Message    string `json:"message"`               // markdown, 1..4000 chars
+    CreateAt   int64  `json:"create_at"`
 }
 ```
+
+### Creator and bots acting for people
+
+`creator_id` is the user who created the todo. A bot (an agent) may create a todo **for**
+someone: it passes `creator_id` on create (and `author_id` on a comment). Then the todo's
+creator is that user and `created_via` is the bot. Only bots may name another user, and the
+user must be an active member of the channel (403 for a person naming someone else, 400 for a
+non-member). The creator gets the creator's notifications (completed, cancelled, blocked);
+both the creator and the bot may delete the todo. History records the bot as the actor of
+the creation, with `creator_id` and `created_via` among its changes.
+
+### Comments
+
+A todo has up to 500 comments. Any member who may change the channel's todos may comment;
+the author, the bot that wrote the comment for them, and channel admins may delete it.
+Comments are never edited and send no notifications.
+
+A comment does not change the todo: its `revision` and `update_at` stay, so an agent's
+`expected_revision` is not broken by somebody's comment. The todo's `comment_count` (stored
+in the channel list) does change, which gives the channel list its next revision and sends
+`todos_changed` (with the todo's unchanged revision) and `assigned_changed` to its assignee.
+To notice new comments, compare `comment_count`. Comments are deleted with their todo
+(also when it is pruned).
 
 ### Statuses
 
 *Active* statuses are `open`, `in_progress` and `blocked`; *closed* ones are `done` and
 `cancelled`. Active todos are what the list shows by default, what "Assigned to me", the
 daily summary and `/todo mine` contain, and what the limit of 1000 open todos per channel
-counts. Closed todos are what "Show closed" and `include_done=true` add, what `done_count`
-counts and what `MaxDoneTodosPerChannel` prunes. `blocked_reason` is required for
+counts. Closed todos are what the "Completed" tab, `status=closed` and `include_done=true`
+show, what `done_count` counts and what `MaxDoneTodosPerChannel` prunes. `blocked_reason` is required for
 `blocked` and cleared by any other status.
 
 ### Revisions
@@ -111,6 +145,11 @@ Todos of a channel form trees through `parent_id`:
   failure is logged but does not fail the channel list; the next load retries. There is no
   process-local repair queue to lose on restart. Until the affected user loads that channel,
   a missing ref can still be absent from "Assigned to me" and the daily summary.
+- `cmt_<todoID>` — JSON `{"channel_id", "comments": [Comment…]}`, oldest first, at most 500.
+  Kept apart from `ch_<channelID>` so that the list, read and written whole by every change,
+  does not grow with comments; the list holds only `comment_count`. A comment is stored
+  first and its count after: a count that a failure left behind is repaired the next time
+  the comments are read.
 - `hist_<todoID>` — JSON `{"channel_id", "entries": [HistoryEntry…]}`, at most 200 entries
   (oldest dropped). It expires 30 days after the todo is deleted or pruned.
 - `idem_<hash>` — the state of an `Idempotency-Key` (see below), expires after 24 hours.
@@ -124,9 +163,14 @@ session or a bot's access token alike.
 - **Read** a channel's list, a tree, a todo's history: `HasPermissionToChannel(user, channel, read_channel)`.
 - **Write** (create, edit, assign, set status, move): read permission **and**
   `create_post` in the channel, and the channel is not archived.
-- **Delete**: write permission **and** one of: the user is the todo's creator; the
-  channel is a DM/GM; the user is a channel admin or system admin
-  (`manage_channel_roles` in the channel or `manage_system`).
+- **Delete**: write permission **and** one of: the user is the todo's creator, or the bot
+  that created it for them (`created_via`); the channel is a DM/GM; the user is a channel
+  admin or system admin (`manage_channel_roles` in the channel or `manage_system`).
+- **Comments**: reading them needs read permission; adding one, write permission; deleting
+  one, write permission and being its author, the bot that wrote it for them, or a channel
+  admin (as for deleting todos, any member of a DM/GM).
+- **Acting for someone** (`creator_id` on create, `author_id` on a comment): only bots, for
+  an active member of the channel.
 - **Assignee** must be a current member of the channel and not deactivated: a person or a
   bot, except the plugin's own bot `shared-todo`.
 
@@ -154,17 +198,33 @@ to finding nothing). Codes:
 | `idempotency_key_reused` | 422 | the key was used with a different body or query |
 | `in_progress` | 409 | a request with the same key is still running |
 | `busy` | 409 | concurrent writers kept winning the race; nothing changed, retry the same request |
+| `too_many_comments` | 409 | the todo already has 500 comments |
 
 `operation` is the index of the failing operation of a batch (absent elsewhere). The `todo`
 of an error is always the todo as stored, never as the failed batch had changed it; two
 operations of one batch giving the same `external_ref` are a 400.
 
 Every todo in a response carries extra computed fields for the requesting user:
-`"can_delete": bool`, `"subtask_count": n`, `"subtask_done_count": n`.
+`"can_delete": bool`, `"subtask_count": n`, `"subtask_done_count": n`, and for a subtask
+`"parent_message"`: the first line of its parent's message (at most 100 characters), to name
+the parent where the subtask is shown out of its tree.
 
 The list is flat; clients build the tree from `parent_id`. A todo whose parent is
 not in the response (e.g. an active subtask of a closed parent while closed todos are
 hidden) is shown at the top level.
+
+**Pages.** The channel list, "Assigned to me" and comments take `limit` (1–200) and
+`offset` (0 or more) and answer with `total`, the number of units in the whole view; without
+`limit` everything from `offset` on. The channel list is paginated only with `status`:
+
+- `status=active` — a unit is a **tree**: a top-level active todo (one whose parent is not an
+  active todo), newest first, followed by all its active descendants (depth-first, siblings
+  oldest first). A page never cuts a tree, so building the tree from a page gives whole trees.
+- `status=closed` — a unit is a closed todo, most recently closed first.
+
+Clients that show "Show more" request offset 0 with a growing limit, so a list that changed
+between two requests neither skips nor repeats todos. `limit` or `offset` without `status`
+is a 400; the legacy `include_done` form returns everything, without `total`.
 
 Requests that ask for the state a todo already has (complete a done todo, reopen an
 active one, set the current status, assign the current assignee, set the current parent,
@@ -201,10 +261,14 @@ duplicate.
 | Method & path | Body | Response |
 |---|---|---|
 | `GET /channels/{channel_id}/todos?include_done=true\|false` | — | `{"channel_id", "revision", "todos": [Todo], "open_count": n, "done_count": n, "can_write": bool}` — active todos first (stored order, newest first), then closed todos (if requested) by `completed_at` desc. `open_count` counts active todos, `done_count` closed ones |
+| `GET /channels/{channel_id}/todos?status=active\|closed&limit=n&offset=n` | — | same shape plus `"total": n`: a page of the active trees or of the closed todos (see Pages) |
 | `GET /channels/{channel_id}/todos?external_ref=…` / `?post_id=…` | — | same shape, only the todos with that `external_ref` / created from that post, any status; 400 if both are empty |
 | `GET /channels/{channel_id}/todos/{todo_id}/tree` | — | same shape: the todo and all its descendants, any status, depth-first, siblings oldest first |
 | `GET /channels/{channel_id}/todos/{todo_id}/history` | — | `{"todo_id", "entries": [HistoryEntry]}`, newest first; readable for 30 days after the todo was deleted |
-| `POST /channels/{channel_id}/todos` | `{"message", "description"?, "assignee_id"?, "parent_id"?, "post_id"?, "reply_to_thread"?, "auto_complete"?, "status"?, "blocked_reason"?, "result"?, "external_ref"?}` | `201` Todo |
+| `POST /channels/{channel_id}/todos` | `{"message", "description"?, "assignee_id"?, "parent_id"?, "post_id"?, "reply_to_thread"?, "auto_complete"?, "status"?, "blocked_reason"?, "result"?, "external_ref"?, "creator_id"?}` (`creator_id`: bots only, see Creator) | `201` Todo |
+| `GET /channels/{channel_id}/todos/{todo_id}/comments?limit=n&offset=n` | — | `{"comments": [Comment + "can_delete"], "total": n}`, newest first |
+| `POST /channels/{channel_id}/todos/{todo_id}/comments` | `{"message", "author_id"?}` (`author_id`: bots only) | `201` Comment + `"can_delete"` |
+| `DELETE /channels/{channel_id}/todos/{todo_id}/comments/{comment_id}` | — | `204`; 403 if not allowed, 404 if there is no such comment |
 | `POST /channels/{channel_id}/batch` | `{"operations": [Operation]}` (see below) | `{"channel_id", "revision", "refs": {ref: id}, "todos": [Todo], "deleted_ids": [id]}` |
 | `PATCH /channels/{channel_id}/todos/{todo_id}` | `{"message"?, "description"?, "auto_complete"?, "result"?, "external_ref"?, "expected_revision"?}` (absent = unchanged, `""` clears `result`/`external_ref`) | Todo |
 | `POST /channels/{channel_id}/todos/{todo_id}/status` | `{"status", "blocked_reason"?, "expected_revision"?}` | Todo |
@@ -214,7 +278,7 @@ duplicate.
 | `POST /channels/{channel_id}/todos/{todo_id}/assign` | `{"assignee_id": "<user id>" \| "", "expected_revision"?}` | Todo |
 | `DELETE /channels/{channel_id}/todos/{todo_id}?expected_revision=n` | — | `204` |
 | `GET /channels/{channel_id}/members?term=<text>` | — | `[{"id","username","first_name","last_name","nickname","is_bot"?}]`, at most 50 active channel members matching `term` (the first 50 by username if empty), bots included except `shared-todo`; `first_name`/`last_name` are empty when the server's `PrivacySettings.ShowFullName` is off |
-| `GET /assigned?reminder=true\|false` | — | `{"todos": [AssignedTodo]}` — active todos assigned to the requesting user across all channels, newest first. `reminder=true` triggers the once-a-day bot summary (as upstream; client sends `X-Timezone-Offset` in minutes) |
+| `GET /assigned?reminder=true\|false&limit=n&offset=n` | — | `{"todos": [AssignedTodo], "total": n}` — active todos assigned to the requesting user across all channels, newest first. `reminder=true` triggers the once-a-day bot summary (as upstream; client sends `X-Timezone-Offset` in minutes) |
 
 ### Batches
 
@@ -224,7 +288,7 @@ validated and applied in order against the list as the earlier ones left it.
 
 | `op` | Fields |
 |---|---|
-| `create` | `ref`?, `parent_id` \| `parent_ref`, `message`, `description`, `assignee_id`, `auto_complete`, `status` (default `open`), `blocked_reason`, `result`, `external_ref`, `post_id`, `reply_to_thread` |
+| `create` | `ref`?, `parent_id` \| `parent_ref`, `message`, `description`, `assignee_id`, `auto_complete`, `status` (default `open`), `blocked_reason`, `result`, `external_ref`, `post_id`, `reply_to_thread`, `creator_id` (bots only) |
 | `update` | target, `expected_revision`?, any of `message`, `description`, `auto_complete`, `result`, `external_ref` |
 | `set_status` | target, `expected_revision`?, `status`, `blocked_reason` |
 | `assign` | target, `expected_revision`?, `assignee_id` (`""` unassigns) |
@@ -254,7 +318,8 @@ type HistoryEntry struct {
 ```
 
 Tracked fields: `message`, `description`, `status`, `blocked_reason`, `assignee_id`,
-`parent_id`, `auto_complete`, `result`, `external_ref`. History is recorded after the list
+`parent_id`, `auto_complete`, `result`, `external_ref`, and on creation `creator_id` and
+`created_via`. Comments are not history entries. History is recorded after the list
 is stored and is best-effort: a failure is logged and never undoes the change. Pruned
 todos get a `deleted` entry with `auto`.
 
@@ -332,16 +397,24 @@ at most 50 lines of 200 characters each and say how many more there are.
   icon, and the post menu action "Add todo" (prefills the message from the post). The
   subtitle names the channel as people see it: the other person's `@username` in a DM,
   never the DM channel's internal name.
-- Two tabs: **Channel** (the current channel's list; follows channel switches) and
-  **Assigned to me** (across channels, grouped by channel, click opens the channel).
-- Channel tab: active todos; a "Show closed (N)" toggle (remembered in
-  `localStorage`) shows done and cancelled todos struck through with who/when closed them.
-- Each todo: a status chip that opens a menu of the five statuses (choosing "Blocked"
-  asks for the reason), markdown message and description (host `window.PostUtils`), the
-  blocked reason and the result, permalink, assignee chip (avatar + name, a BOT tag for
-  bots, click to reassign), "created by … · date", menu: Edit, Assign…, Unassign, Add
-  subtask, Make subtask of…, Move to top level (if it has a parent), Delete (only if
-  `can_delete`).
+- Three tabs, each with a gray count badge (hidden at 0): **Channel** (the current
+  channel's active todos as trees; follows channel switches; badge `open_count`),
+  **Assigned to me** (across channels, grouped by channel, click opens the channel; badge:
+  its `total`) and **Completed** (the current channel's done and cancelled todos, most
+  recently closed first, flat with "↳ parent"; badge `done_count`).
+- Every list shows 20 units and "Show more" adds 20 (see Pages); a refresh keeps the
+  number shown.
+- Each todo: a status chip at the start of its title that opens a menu of the five statuses
+  (choosing "Blocked" asks for the reason), markdown message and description (host
+  `window.PostUtils`), the blocked reason and the result, permalink, assignee chip
+  (avatar + name, a BOT tag for bots, click to reassign), a "💬 N" comment count next to it
+  (hidden at 0), "created by … [via bot] · date" (closed todos also say who closed them and
+  when), menu: Edit, Add comment, Assign…, Unassign, Add subtask, Make subtask of…, Move to
+  top level (if it has a parent), Delete (only if `can_delete`).
+- Clicking a todo (not a link or control in it), its comment count or "Add comment" opens its
+  comments below it: the latest 20, oldest at the top, "Show earlier comments", each with
+  its author, date, markdown text and Delete when allowed, and a box to write a new one
+  (Enter sends, Shift+Enter is a new line).
 - Edit sends `expected_revision`; if the todo changed meanwhile, the form closes with
   "This todo was changed meanwhile; showing the current version" and the list refreshes.
 - Subtasks: rendered as an indented tree under their parent (subtasks oldest first),

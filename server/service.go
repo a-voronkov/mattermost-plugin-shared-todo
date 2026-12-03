@@ -27,6 +27,9 @@ type TodoView struct {
 	// and of those the done ones.
 	SubtaskCount     int `json:"subtask_count"`
 	SubtaskDoneCount int `json:"subtask_done_count"`
+	// ParentMessage is the first line of the parent's message, for showing a subtask out of
+	// its tree (a list page, "assigned to me"). "" for a top-level todo.
+	ParentMessage string `json:"parent_message,omitempty"`
 }
 
 // ListResponse is a channel's list, or part of it, as returned to one user.
@@ -38,6 +41,24 @@ type ListResponse struct {
 	OpenCount int         `json:"open_count"` // active todos of the channel
 	DoneCount int         `json:"done_count"` // closed (done or cancelled) todos of the channel
 	CanWrite  bool        `json:"can_write"`
+	// Total is the number of units of the requested view, all pages together (see ListQuery);
+	// absent for views that are not paginated.
+	Total *int `json:"total,omitempty"`
+}
+
+// List views of ListQuery.Status.
+const (
+	viewActive = "active"
+	viewClosed = "closed"
+)
+
+// ListQuery selects a channel list view. Without Status, the legacy view: the active todos
+// and, with IncludeDone, the closed ones, all of them. With Status, a page of the active view
+// (units are trees, see ChannelTodos.ActivePage) or of the closed view.
+type ListQuery struct {
+	Status      string
+	IncludeDone bool
+	Page        page
 }
 
 // AssignedTodo is an active todo assigned to the requesting user, with where it lives.
@@ -75,6 +96,8 @@ type CreateRequest struct {
 	BlockedReason string `json:"blocked_reason"`
 	Result        string `json:"result"`
 	ExternalRef   string `json:"external_ref"`
+	// CreatorID lets a bot create the todo for a member of the channel (see checkOnBehalf).
+	CreatorID string `json:"creator_id"`
 }
 
 // UpdateRequest is the input of Service.Update; nil fields stay unchanged.
@@ -191,6 +214,37 @@ func (s *Service) checkAssignee(channel *model.Channel, assigneeID string) error
 	return nil
 }
 
+// checkOnBehalf verifies that the actor may create a todo (or write a comment) for userID:
+// anybody may name themselves, and only a bot may name someone else, an active member of the
+// channel. A person naming somebody else would put words in their mouth; a bot doing it is an
+// agent recording who asked for the work.
+func (s *Service) checkOnBehalf(actorID string, channel *model.Channel, userID string) error {
+	if userID == actorID {
+		return nil
+	}
+	if !model.IsValidId(userID) {
+		return badRequest("unknown user to act for")
+	}
+	actor, appErr := s.api.GetUser(actorID)
+	if appErr != nil {
+		return errors.Wrap(appErr, "failed to load the requesting user")
+	}
+	if !actor.IsBot {
+		return forbidden("only a bot can act for another user")
+	}
+	user, appErr := s.api.GetUser(userID)
+	if appErr != nil {
+		return lookupFailed(appErr, badRequest("unknown user to act for"), "the user to act for")
+	}
+	if !s.assignable(user) {
+		return badRequest("a bot cannot act for this user")
+	}
+	if _, appErr = s.api.GetChannelMember(channel.Id, userID); appErr != nil {
+		return lookupFailed(appErr, badRequest("the user to act for must be a member of the channel"), "the membership of the user to act for")
+	}
+	return nil
+}
+
 // lookupFailed is the answer to a failed lookup: missing, when the thing does not exist, which
 // is the caller's mistake; otherwise the lookup itself failed, a server error, so that a caller
 // retries instead of taking it as a final answer about its request.
@@ -207,26 +261,49 @@ type viewer struct {
 	writer    bool
 	moderator bool
 	counts    map[string][2]int
+	messages  map[string]string // todo id -> message, to name parents
 }
 
 func (s *Service) newViewer(userID string, channel *model.Channel, list *ChannelTodos) *viewer {
 	writer := s.canWrite(userID, channel)
+	messages := make(map[string]string, len(list.Todos))
+	for _, t := range list.Todos {
+		messages[t.ID] = t.Message
+	}
 	return &viewer{
 		userID:    userID,
 		writer:    writer,
 		moderator: writer && s.isModerator(userID, channel),
 		counts:    list.SubtaskCounts(),
+		messages:  messages,
 	}
 }
 
 func (v *viewer) view(todo *Todo) *TodoView {
 	n := v.counts[todo.ID]
-	return &TodoView{
+	view := &TodoView{
 		Todo:             todo,
-		CanDelete:        v.writer && (v.moderator || todo.CreatorID == v.userID),
+		CanDelete:        v.writer && (v.moderator || todo.createdBy(v.userID)),
 		SubtaskCount:     n[0],
 		SubtaskDoneCount: n[1],
 	}
+	if message, ok := v.messages[todo.ParentID]; ok && todo.ParentID != "" {
+		view.ParentMessage = parentLabel(message)
+	}
+	return view
+}
+
+// maxParentLabelRunes bounds TodoView.ParentMessage.
+const maxParentLabelRunes = 100
+
+// parentLabel is the first line of a todo's message, shortened, to name it as a parent.
+func parentLabel(message string) string {
+	line, _, _ := strings.Cut(message, "\n")
+	line = strings.TrimSpace(line)
+	if runes := []rune(line); len(runes) > maxParentLabelRunes {
+		line = string(runes[:maxParentLabelRunes-1]) + "…"
+	}
+	return line
 }
 
 // --- events ---
@@ -258,6 +335,14 @@ func (s *Service) indexSync(userID, channelID string, todoIDs ...string) {
 // List returns the channel's todos for the user: the active ones, and with includeDone the
 // closed ones too.
 func (s *Service) List(userID, channelID string, includeDone bool) (*ListResponse, error) {
+	return s.ListView(userID, channelID, ListQuery{IncludeDone: includeDone, Page: page{limit: -1}})
+}
+
+// ListView returns a view of the channel's todos for the user, see ListQuery.
+func (s *Service) ListView(userID, channelID string, q ListQuery) (*ListResponse, error) {
+	if q.Status != "" && q.Status != viewActive && q.Status != viewClosed {
+		return nil, badRequest(`unknown status; use "active" or "closed"`)
+	}
 	channel, err := s.readableChannel(userID, channelID)
 	if err != nil {
 		return nil, err
@@ -275,7 +360,19 @@ func (s *Service) List(userID, channelID string, includeDone bool) (*ListRespons
 	if repaired {
 		s.publishAssignedChanged(userID)
 	}
-	return s.listResponse(userID, channel, list, list.Ordered(includeDone)), nil
+	var todos []*Todo
+	var total int
+	switch q.Status {
+	case "":
+		return s.listResponse(userID, channel, list, list.Ordered(q.IncludeDone)), nil
+	case viewActive:
+		todos, total = list.ActivePage(q.Page)
+	default:
+		todos, total = list.ClosedPage(q.Page)
+	}
+	resp := s.listResponse(userID, channel, list, todos)
+	resp.Total = &total
+	return resp, nil
 }
 
 // Create adds a todo to the channel, optionally as a subtask of another todo.
@@ -306,6 +403,7 @@ func (s *Service) Create(userID, channelID string, req CreateRequest) (*TodoView
 	if req.ExternalRef != "" {
 		op.ExternalRef = &req.ExternalRef
 	}
+	op.CreatorID = req.CreatorID
 	return s.single(userID, channelID, op, false)
 }
 
