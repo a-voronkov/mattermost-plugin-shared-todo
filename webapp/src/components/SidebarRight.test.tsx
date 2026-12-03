@@ -1,12 +1,14 @@
 import React from 'react';
-import {fireEvent, render, screen, waitFor} from '@testing-library/react';
+import {act, fireEvent, render, screen, waitFor, within} from '@testing-library/react';
 import {Provider} from 'react-redux';
 import {createStore} from 'redux';
 
 import {assignedReceived} from '../actions';
+import {ApiClient} from '../client';
+import {series} from '../../test/recurring';
 import {pluginStateKey} from '../manifest';
 import {initialState, reducer} from '../reducer';
-import type {Channel, RootState, UserProfile} from '../types';
+import type {Channel, RootState, Series, Todo, UserProfile} from '../types';
 import {SidebarRight} from './SidebarRight';
 
 const currentUser: UserProfile = {id: 'user-1', username: 'alex', first_name: 'Alex', last_name: '', nickname: '', locale: 'en'};
@@ -33,6 +35,79 @@ function emptyList(channelId: string) {
 }
 
 describe('SidebarRight', () => {
+    afterEach(() => jest.restoreAllMocks());
+
+    it('does not navigate away from another tab when an unmounted recurring form finishes saving', async () => {
+        let resolve!: (saved: Series) => void;
+        jest.spyOn(ApiClient.prototype, 'getTodoPage').mockResolvedValue({channel_id: 'channel-1', revision: 1, todos: [], total: 0, open_count: 0, done_count: 0, series_count: 0, can_write: true});
+        jest.spyOn(ApiClient.prototype, 'createSeries').mockImplementation(() => new Promise((done) => { resolve = done; }));
+        jest.spyOn(ApiClient.prototype, 'listSeries').mockResolvedValue({channel_id: 'channel-1', series: [series], can_write: true});
+        jest.spyOn(ApiClient.prototype, 'getAssigned').mockResolvedValue({todos: [], total: 0});
+        const store = makeStore({id: 'channel-1', display_name: 'Town Square', name: 'town-square', type: 'O', team_id: 'team-1'});
+        render(<Provider store={store}><SidebarRight/></Provider>);
+        await screen.findByRole('button', {name: 'Add todo'});
+        fireEvent.click(screen.getByRole('button', {name: 'More add options'}));
+        fireEvent.click(screen.getByRole('menuitem', {name: 'Add recurring todo…'}));
+        fireEvent.change(screen.getByRole('textbox', {name: 'Todo'}), {target: {value: series.message}});
+        fireEvent.click(screen.getByRole('button', {name: 'Add', exact: true}));
+        fireEvent.click(screen.getByRole('tab', {name: 'Assigned to me'}));
+        await act(async () => { resolve(series); await Promise.resolve(); });
+        expect(screen.getByRole('tab', {name: 'Assigned to me'}).getAttribute('aria-selected')).toBe('true');
+        expect(screen.queryByRole('form', {name: 'Add recurring todo…'})).toBeNull();
+    });
+
+    it('creates a weekly series, reloads the count, runs it and links its instance back to the series', async () => {
+        let allSeries: Series[] = [];
+        let todos: Todo[] = [];
+        let revision = 1;
+        const instance: Todo = {id: 'instance', channel_id: 'channel-1', message: series.message, creator_id: 'user-1', status: 'open', revision: 1, create_at: 1, update_at: 1, can_delete: true, subtask_count: 0, subtask_done_count: 0, series_id: series.id, occurrence_at: 1};
+        jest.spyOn(ApiClient.prototype, 'getTodoPage').mockImplementation(async () => ({channel_id: 'channel-1', revision, todos, total: todos.length, open_count: todos.length, done_count: 0, series_count: allSeries.length, can_write: true}));
+        const lists = jest.spyOn(ApiClient.prototype, 'listSeries').mockImplementation(async () => ({channel_id: 'channel-1', series: allSeries, can_write: true}));
+        const create = jest.spyOn(ApiClient.prototype, 'createSeries').mockImplementation(async (_channelId, input) => {
+            allSeries = [{...series, ...input}];
+            revision++;
+            return allSeries[0] ?? series;
+        });
+        const run = jest.spyOn(ApiClient.prototype, 'runSeries').mockImplementation(async () => { todos = [instance]; revision++; return instance; });
+        const edit = jest.spyOn(ApiClient.prototype, 'updateSeries').mockImplementation(async (_channelId, _id, input) => {
+            const updated = {...series, ...input};
+            allSeries = [updated];
+            revision++;
+            return updated;
+        });
+        jest.spyOn(ApiClient.prototype, 'previewSchedule').mockResolvedValue({schedule: series.schedule, summary: series.summary, next: series.next, rrule: series.rrule});
+        const store = makeStore({id: 'channel-1', display_name: 'Town Square', name: 'town-square', type: 'O', team_id: 'team-1'});
+        render(<Provider store={store}><SidebarRight/></Provider>);
+        await screen.findByRole('button', {name: 'Add todo'});
+        expect(lists).not.toHaveBeenCalled();
+        fireEvent.click(screen.getByRole('button', {name: 'More add options'}));
+        fireEvent.click(screen.getByRole('menuitem', {name: 'Add recurring todo…'}));
+        fireEvent.change(screen.getByRole('textbox', {name: 'Todo'}), {target: {value: series.message}});
+        fireEvent.change(screen.getByLabelText('Repeat unit'), {target: {value: 'weekly'}});
+        fireEvent.click(screen.getByRole('button', {name: 'Add', exact: true}));
+        await waitFor(() => expect(screen.queryByRole('button', {name: 'Add', exact: true})).toBeNull());
+        expect(create).toHaveBeenCalledWith('channel-1', expect.objectContaining({message: series.message, schedule: expect.objectContaining({freq: 'weekly', weekdays: expect.any(Array)})}));
+        fireEvent.click(screen.getByRole('button', {name: 'Hide recurring'}));
+        expect(screen.getByRole('button', {name: 'Show recurring (1)'})).not.toBeNull();
+        fireEvent.click(screen.getByRole('button', {name: 'Show recurring (1)'}));
+        const row = within(await screen.findByRole('article', {name: series.message}));
+        fireEvent.click(row.getByRole('button', {name: 'Recurring todo actions'}));
+        fireEvent.click(row.getByRole('menuitem', {name: 'Create now'}));
+        const mark = await screen.findByRole('button', {name: 'Show recurring series'});
+        expect(run).toHaveBeenCalledWith('channel-1', series.id);
+        expect(mark.title).toBe(series.summary);
+        fireEvent.click(screen.getByRole('button', {name: 'Hide recurring'}));
+        fireEvent.click(mark);
+        await waitFor(() => expect(document.querySelector('.shared-todo-recurring-item--highlighted')).not.toBeNull());
+        const reopenedRow = within(screen.getByRole('article', {name: series.message}));
+        await waitFor(() => expect((reopenedRow.getByRole('button', {name: 'Recurring todo actions'}) as HTMLButtonElement).disabled).toBe(false));
+        fireEvent.click(reopenedRow.getByRole('button', {name: 'Recurring todo actions'}));
+        fireEvent.click(reopenedRow.getByRole('menuitem', {name: 'Edit'}));
+        fireEvent.change(screen.getByRole('textbox', {name: 'Description'}), {target: {value: 'Updated notes'}});
+        fireEvent.click(screen.getByRole('button', {name: 'Save'}));
+        await waitFor(() => expect(edit).toHaveBeenCalledWith('channel-1', series.id, expect.objectContaining({description: 'Updated notes', expected_revision: 3})));
+        expect(edit.mock.calls[0]?.[2].schedule).toBeUndefined();
+    });
     it('loads and renders the current channel tab', async () => {
         globalThis.fetch = jest.fn().mockResolvedValue({
             ok: true,

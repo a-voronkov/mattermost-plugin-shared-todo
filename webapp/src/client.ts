@@ -1,6 +1,6 @@
 import {pluginId} from './manifest';
 import {MAX_PAGE_SIZE} from './types';
-import type {AssignedResponse, Comment, CommentListResponse, CreateTodoInput, Member, Todo, TodoListResponse, TodoStatus, TodoViewStatus, UpdateTodoInput, UserProfile} from './types';
+import type {AssignedResponse, Comment, CommentListResponse, CreateTodoInput, Member, Schedule, SchedulePreview, Series, SeriesInput, SeriesListResponse, Todo, TodoListResponse, TodoStatus, TodoViewStatus, UpdateTodoInput, UserProfile} from './types';
 
 function sitePath(siteURL: string): string {
     if (!siteURL) {
@@ -113,6 +113,43 @@ export class ApiClient {
 
     getTodos(channelId: string, includeDone: boolean): Promise<TodoListResponse> {
         return this.request(`/channels/${encodeURIComponent(channelId)}/todos?include_done=${includeDone}`);
+    }
+
+    listSeries(channelId: string): Promise<SeriesListResponse> {
+        return this.request(`/channels/${encodeURIComponent(channelId)}/recurring`);
+    }
+
+    createSeries(channelId: string, input: SeriesInput): Promise<Series> {
+        return this.request(`/channels/${encodeURIComponent(channelId)}/recurring`, {method: 'POST', body: JSON.stringify(input)});
+    }
+
+    updateSeries(channelId: string, id: string, input: Partial<SeriesInput> & {expected_revision?: number}): Promise<Series> {
+        return this.request(`/channels/${encodeURIComponent(channelId)}/recurring/${encodeURIComponent(id)}`, {method: 'PATCH', body: JSON.stringify(input)});
+    }
+
+    pauseSeries(channelId: string, id: string, expectedRevision?: number): Promise<Series> {
+        return this.request(`/channels/${encodeURIComponent(channelId)}/recurring/${encodeURIComponent(id)}/pause`, {
+            method: 'POST', body: expectedRevision === undefined ? undefined : JSON.stringify({expected_revision: expectedRevision}),
+        });
+    }
+
+    resumeSeries(channelId: string, id: string, expectedRevision?: number): Promise<Series> {
+        return this.request(`/channels/${encodeURIComponent(channelId)}/recurring/${encodeURIComponent(id)}/resume`, {
+            method: 'POST', body: expectedRevision === undefined ? undefined : JSON.stringify({expected_revision: expectedRevision}),
+        });
+    }
+
+    runSeries(channelId: string, id: string): Promise<Todo> {
+        return this.request(`/channels/${encodeURIComponent(channelId)}/recurring/${encodeURIComponent(id)}/run`, {method: 'POST'});
+    }
+
+    deleteSeries(channelId: string, id: string, expectedRevision?: number): Promise<void> {
+        const query = expectedRevision === undefined ? '' : `?expected_revision=${expectedRevision}`;
+        return this.request(`/channels/${encodeURIComponent(channelId)}/recurring/${encodeURIComponent(id)}${query}`, {method: 'DELETE'});
+    }
+
+    previewSchedule(schedule: Schedule, count?: number): Promise<SchedulePreview> {
+        return this.request('/recurring/preview', {method: 'POST', body: JSON.stringify({schedule, count})});
     }
 
     getTodoPage(channelId: string, status: TodoViewStatus, limit: number): Promise<TodoListResponse> {

@@ -1,4 +1,4 @@
-import type {AssignedResponse, PluginState, RhsTab, Todo, TodoListResponse, TodoViewStatus, UserProfile} from './types';
+import type {AssignedResponse, PluginState, RhsTab, SeriesListResponse, Todo, TodoListResponse, TodoViewStatus, UserProfile} from './types';
 
 export const CHANNEL_REQUESTED = 'shared-todo/channel-requested' as const;
 export const CHANNEL_RECEIVED = 'shared-todo/channel-received' as const;
@@ -13,6 +13,19 @@ export const OPEN_ADD_FORM = 'shared-todo/open-add-form' as const;
 export const CLOSE_ADD_FORM = 'shared-todo/close-add-form' as const;
 export const USERS_RECEIVED = 'shared-todo/users-received' as const;
 export const DISMISS_ERROR = 'shared-todo/dismiss-error' as const;
+export const RECURRING_REQUESTED = 'shared-todo/recurring-requested' as const;
+export const RECURRING_RECEIVED = 'shared-todo/recurring-received' as const;
+export const RECURRING_FAILED = 'shared-todo/recurring-failed' as const;
+export const SHOW_RECURRING = 'shared-todo/show-recurring' as const;
+export const OPEN_RECURRING_FORM = 'shared-todo/open-recurring-form' as const;
+export const CLOSE_RECURRING_FORM = 'shared-todo/close-recurring-form' as const;
+
+export const recurringRequested = (channelId: string) => ({type: RECURRING_REQUESTED, channelId});
+export const recurringReceived = (response: SeriesListResponse) => ({type: RECURRING_RECEIVED, response});
+export const recurringFailed = (channelId: string, error: string) => ({type: RECURRING_FAILED, channelId, error});
+export const showRecurring = (channelId: string, shown = true, highlightedId = '') => ({type: SHOW_RECURRING, channelId, shown, highlightedId});
+export const openRecurringForm = (seriesId = '') => ({type: OPEN_RECURRING_FORM, seriesId});
+export const closeRecurringForm = () => ({type: CLOSE_RECURRING_FORM});
 
 export const channelRequested = (channelId: string, status: TodoViewStatus, limit: number) => ({type: CHANNEL_REQUESTED, channelId, status, limit});
 export const channelReceived = (status: TodoViewStatus, limit: number, response: TodoListResponse) => ({type: CHANNEL_RECEIVED, status, limit, response});
@@ -31,6 +44,12 @@ export const usersReceived = (users: UserProfile[]) => ({type: USERS_RECEIVED, u
 export const dismissError = (target: 'assigned' | string, status: TodoViewStatus = 'active') => ({type: DISMISS_ERROR, target, status});
 
 export type PluginAction =
+    | ReturnType<typeof recurringRequested>
+    | ReturnType<typeof recurringReceived>
+    | ReturnType<typeof recurringFailed>
+    | ReturnType<typeof showRecurring>
+    | ReturnType<typeof openRecurringForm>
+    | ReturnType<typeof closeRecurringForm>
     | ReturnType<typeof channelRequested>
     | ReturnType<typeof channelReceived>
     | ReturnType<typeof channelFailed>

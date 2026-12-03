@@ -1,6 +1,46 @@
 import {ApiClient} from './client';
+import {schedule, series} from '../test/recurring';
 
 describe('ApiClient', () => {
+    it('uses the recurring REST contract with encoded ids and CSRF on every write', async () => {
+        const fetchMock = jest.fn().mockResolvedValue({ok: true, status: 200, text: async () => JSON.stringify(series)});
+        globalThis.fetch = fetchMock as unknown as typeof fetch;
+        const client = new ApiClient('https://chat.example.test/mattermost');
+        const base = '/mattermost/plugins/com.github.a-voronkov.shared-todo/api/v1';
+        const path = `${base}/channels/channel%2F1/recurring`;
+        const input = {message: 'Task', schedule};
+        const requests: Array<[() => Promise<unknown>, string, string, unknown?]> = [
+            [() => client.listSeries('channel/1'), path, 'GET'],
+            [() => client.createSeries('channel/1', input), path, 'POST', input],
+            [() => client.updateSeries('channel/1', 'series/1', {...input, expected_revision: 3}), `${path}/series%2F1`, 'PATCH', {...input, expected_revision: 3}],
+            [() => client.pauseSeries('channel/1', 'series/1', 3), `${path}/series%2F1/pause`, 'POST', {expected_revision: 3}],
+            [() => client.resumeSeries('channel/1', 'series/1'), `${path}/series%2F1/resume`, 'POST'],
+            [() => client.runSeries('channel/1', 'series/1'), `${path}/series%2F1/run`, 'POST'],
+            [() => client.deleteSeries('channel/1', 'series/1', 3), `${path}/series%2F1?expected_revision=3`, 'DELETE'],
+            [() => client.previewSchedule(schedule, 3), `${base}/recurring/preview`, 'POST', {schedule, count: 3}],
+            [() => client.previewSchedule(schedule), `${base}/recurring/preview`, 'POST', {schedule}],
+            [() => client.deleteSeries('channel/1', 'series/1'), `${path}/series%2F1`, 'DELETE'],
+        ];
+        for (const [request, url, method, body] of requests) {
+            await request();
+            expect(fetchMock).toHaveBeenLastCalledWith(url, expect.objectContaining({
+                method,
+                ...(body === undefined ? {} : {body: JSON.stringify(body)}),
+                headers: expect.objectContaining({
+                    'X-Requested-With': 'XMLHttpRequest',
+                    ...(method === 'GET' ? {} : {'X-CSRF-Token': 'csrf-token'}),
+                }),
+            }));
+            if (body === undefined) {
+                expect(fetchMock.mock.calls[fetchMock.mock.calls.length - 1]?.[1].body).toBeUndefined();
+            }
+        }
+    });
+
+    it.each(['previous_active', 'too_many_series', 'revision_mismatch'])('preserves the recurring error code %s', async (code) => {
+        globalThis.fetch = jest.fn().mockResolvedValue({ok: false, status: 409, text: async () => JSON.stringify({error: 'Conflict', code, todo: {id: 'instance'}})}) as unknown as typeof fetch;
+        await expect(new ApiClient('').runSeries('c', 's')).rejects.toMatchObject({code, status: 409, todo: {id: 'instance'}});
+    });
     beforeEach(() => {
         Object.defineProperty(document, 'cookie', {configurable: true, value: 'MMCSRF=csrf-token'});
     });

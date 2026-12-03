@@ -1,6 +1,8 @@
 import {initialState, reducer} from './reducer';
 import {assignedReceived, assignedRequested, channelReceived, channelRequested, openAddForm, todoDeleted, todoUpserted} from './actions';
 import type {AssignedTodo, Todo, TodoListResponse} from './types';
+import {closeRecurringForm, openRecurringForm, recurringFailed, recurringReceived, recurringRequested, showRecurring} from './actions';
+import {series} from '../test/recurring';
 
 const openTodo: Todo = {
     id: 'todo-1',
@@ -23,11 +25,45 @@ const response: TodoListResponse = {
     todos: [openTodo],
     open_count: 1,
     done_count: 0,
+    series_count: 1,
     can_write: true,
     total: 1,
 };
 
 describe('reducer', () => {
+    it('tracks recurring requests, errors and visibility independently per channel', () => {
+        let state = reducer(initialState, showRecurring('channel-1', true, series.id));
+        state = reducer(state, recurringRequested('channel-1'));
+        expect(state.recurring['channel-1']).toMatchObject({loading: true, shown: true, highlightedId: series.id});
+        state = reducer(state, recurringReceived({channel_id: 'channel-1', series: [series], can_write: true}));
+        state = reducer(state, recurringFailed('channel-2', 'No permission'));
+        expect(state.recurring['channel-1']).toMatchObject({series: [series], loaded: true, loading: false, error: '', shown: true});
+        expect(state.recurring['channel-2']).toMatchObject({loaded: false, error: 'No permission'});
+        state = reducer(state, showRecurring('channel-1', false));
+        expect(state.recurring['channel-1']?.shown).toBe(false);
+        state = reducer(state, showRecurring('channel-1', true, series.id));
+        const previousVersion = state.recurring['channel-1']?.highlightVersion;
+        state = reducer(state, showRecurring('channel-1', true, series.id));
+        expect(state.recurring['channel-1']?.highlightVersion).toBe((previousVersion ?? 0) + 1);
+    });
+
+    it('opens create/edit recurring forms and closes the other add form', () => {
+        let state = reducer(initialState, openAddForm());
+        state = reducer(state, openRecurringForm(series.id));
+        expect(state.recurringForm).toEqual({open: true, seriesId: series.id});
+        expect(state.addForm.open).toBe(false);
+        expect(state.rhsTab).toBe('channel');
+        state = reducer(state, closeRecurringForm());
+        expect(state.recurringForm.open).toBe(false);
+        state = reducer(state, openRecurringForm());
+        state = reducer(state, openAddForm());
+        expect(state.recurringForm.open).toBe(false);
+    });
+
+    it('keeps the newest series_count across independently loaded todo views', () => {
+        const state = reducer(reducer(initialState, channelReceived('active', 20, {...response, revision: 5, series_count: 4})), channelReceived('closed', 20, {...response, revision: 4, series_count: 2}));
+        expect(state.channels['channel-1']?.series_count).toBe(4);
+    });
     it('stores channel list responses by channel', () => {
         const parent = {...openTodo, auto_complete: true, subtask_count: 2, subtask_done_count: 1};
         const withSubtasks = {...response, todos: [parent]};

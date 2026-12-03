@@ -81,6 +81,38 @@ try {
     const completedTab = page.getByRole('tab', {name: /Completed/}).first();
     await completedTab.evaluate((element) => element.click());
     await page.getByRole('tab', {name: /Completed/, selected: true}).first().waitFor({timeout: 10_000});
+    // Recurring series: exercise the UI on both host React versions. A future start keeps
+    // the scheduler from creating the first instance before the explicit "Create now".
+    await page.getByRole('tab', {name: /^Channel/}).first().evaluate((element) => element.click());
+    await page.getByRole('button', {name: 'More add options'}).evaluate((element) => element.click());
+    await page.getByRole('menuitem', {name: 'Add recurring todo…'}).evaluate((element) => element.click());
+    const recurringForm = page.locator('.shared-todo-recurring-form');
+    const seriesMessage = `E2E recurring todo ${Date.now()}`;
+    await recurringForm.getByRole('textbox', {name: 'Todo', exact: true}).fill(seriesMessage, {force: true});
+    await recurringForm.getByLabel('Repeat unit').selectOption('weekly', {force: true});
+    // The form defaults to today's weekday, in the schedule timezone.
+    await recurringForm.locator('[aria-pressed="true"]').waitFor();
+    const start = recurringForm.getByLabel('Start date');
+    const nextWeek = new Date(`${await start.inputValue()}T12:00:00Z`);
+    nextWeek.setUTCDate(nextWeek.getUTCDate() + 7);
+    await start.fill(nextWeek.toISOString().slice(0, 10), {force: true});
+    await recurringForm.getByRole('button', {name: 'Add', exact: true}).evaluate((element) => element.click());
+    await recurringForm.waitFor({state: 'detached', timeout: 15_000});
+    const showRecurring = page.getByRole('button', {name: /^Show recurring \(/});
+    if (await showRecurring.count()) {
+        await showRecurring.evaluate((element) => element.click());
+    }
+    const recurringItem = page.locator('.shared-todo-recurring-item').filter({hasText: seriesMessage});
+    await recurringItem.waitFor({timeout: 15_000});
+    await recurringItem.getByRole('button', {name: 'Recurring todo actions'}).evaluate((element) => element.click());
+    await recurringItem.getByRole('menuitem', {name: 'Create now'}).evaluate((element) => element.click());
+    const instance = page.locator('.shared-todo-item').filter({hasText: seriesMessage});
+    await instance.getByRole('button', {name: 'Show recurring series'}).waitFor({timeout: 15_000});
+    await page.getByRole('button', {name: 'Hide recurring'}).evaluate((element) => element.click());
+    await recurringItem.waitFor({state: 'detached'});
+    await instance.getByRole('button', {name: 'Show recurring series'}).evaluate((element) => element.click());
+    await page.locator('.shared-todo-recurring-item--highlighted').filter({hasText: seriesMessage}).waitFor();
+    await page.waitForFunction((element) => document.activeElement === element, await recurringItem.elementHandle());
     ok = pluginErrors.length === 0;
 } catch (error) {
     console.error(`web app check: ${error.message}`);
