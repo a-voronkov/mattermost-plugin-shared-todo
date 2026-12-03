@@ -1,0 +1,9 @@
+mattermost-plugin-shared-todo
+Copyright (c) 2026 Alexander Voronkov
+
+This project is derived from mattermost-plugin-todo
+(https://github.com/mattermost-community/mattermost-plugin-todo),
+Copyright (c) 2015-present Mattermost, Inc., licensed under the Apache License,
+Version 2.0 (see LICENSE-APACHE-2.0). Portions of the webapp styling, the
+right-hand sidebar layout and the app bar icon come from that project and were
+modified. The rest of this project is licensed under the MIT License (see LICENSE).

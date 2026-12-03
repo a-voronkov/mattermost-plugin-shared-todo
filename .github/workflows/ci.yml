@@ -1,0 +1,122 @@
+name: ci
+
+# The whole pipeline: static checks and unit tests of the server and the webapp (on React 18
+# and 19), both release bundles, and an end-to-end check of each bundle on real Mattermost
+# servers. The release workflow runs it too, so nothing is published untested.
+on:
+  # Pull requests run it for their branches; main runs it again after each merge.
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+    inputs:
+      version:
+        description: Version to stamp into the bundles; defaults to plugin.json's.
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+jobs:
+  server:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Check formatting
+        run: |
+          unformatted="$(gofmt -l server)"
+          if [ -n "$unformatted" ]; then echo "gofmt needed:"; echo "$unformatted"; exit 1; fi
+      - run: go mod verify
+      - run: go vet ./...
+      - name: Test
+        run: |
+          go test -race -count=1 -coverprofile=coverage.out ./...
+          echo "Server coverage: $(go tool cover -func=coverage.out | tail -1 | awk '{print $NF}')" >> "$GITHUB_STEP_SUMMARY"
+      - uses: golangci/golangci-lint-action@v6
+        with:
+          version: v1.64.8
+      - uses: actions/upload-artifact@v7
+        with:
+          name: server-coverage
+          path: coverage.out
+
+  webapp:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        react: ['19', '18']
+    defaults:
+      run:
+        working-directory: webapp
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: webapp/.nvmrc
+          cache: npm
+          cache-dependency-path: webapp/package-lock.json
+      - run: npm ci
+      - name: Use React 18 (Mattermost 11 host)
+        if: matrix.react == '18'
+        run: npm i --no-save react@18 react-dom@18 @types/react@18 @types/react-dom@18
+      - run: npm run lint
+        if: matrix.react == '19'
+      - run: npm run check-types
+      - run: npm test -- --ci --coverage
+      - uses: actions/upload-artifact@v7
+        with:
+          name: webapp-coverage-react${{ matrix.react }}
+          path: webapp/coverage
+          if-no-files-found: ignore
+
+  bundle:
+    needs: [server, webapp]
+    uses: ./.github/workflows/build.yml
+    with:
+      version: ${{ inputs.version }}
+
+  e2e:
+    needs: bundle
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The Mattermost 11 bundle on the version this plugin was made for.
+          - {target: mm11, mattermost: '11.3.0'}
+          # The Mattermost 12 bundle on the oldest and a newer 12.x.
+          - {target: mm12, mattermost: '12.0'}
+          - {target: mm12, mattermost: '12.1'}
+    name: e2e (${{ matrix.target }} on Mattermost ${{ matrix.mattermost }})
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: webapp/.nvmrc
+      - uses: actions/download-artifact@v8
+        with:
+          name: plugin-bundles
+          path: dist
+      - name: Install Playwright
+        working-directory: e2e
+        run: |
+          npm install --no-audit --no-fund
+          npx playwright install --with-deps chromium
+      - name: Run
+        run: bash e2e/run.sh "$(ls dist/*-${{ matrix.target }}.tar.gz)" "${{ matrix.mattermost }}" e2e-artifacts
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: e2e-${{ matrix.target }}-mattermost-${{ matrix.mattermost }}
+          path: e2e-artifacts
+          if-no-files-found: ignore

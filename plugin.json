@@ -1,0 +1,43 @@
+{
+    "id": "com.github.a-voronkov.shared-todo",
+    "name": "Shared Todo",
+    "description": "Shared todo lists for every channel and direct message, with assignees and completed history.",
+    "homepage_url": "https://github.com/a-voronkov/mattermost-plugin-shared-todo",
+    "support_url": "https://github.com/a-voronkov/mattermost-plugin-shared-todo/issues",
+    "release_notes_url": "https://github.com/a-voronkov/mattermost-plugin-shared-todo/releases",
+    "icon_path": "assets/icon.svg",
+    "version": "0.1.0",
+    "min_server_version": "12.0.0",
+    "server": {
+        "executables": {
+            "linux-amd64": "server/dist/plugin-linux-amd64",
+            "linux-arm64": "server/dist/plugin-linux-arm64",
+            "darwin-amd64": "server/dist/plugin-darwin-amd64",
+            "darwin-arm64": "server/dist/plugin-darwin-arm64",
+            "windows-amd64": "server/dist/plugin-windows-amd64.exe"
+        }
+    },
+    "webapp": {
+        "bundle_path": "webapp/dist/main.js"
+    },
+    "settings_schema": {
+        "header": "",
+        "footer": "",
+        "settings": [
+            {
+                "key": "NotifyAssignee",
+                "display_name": "Notify assignees:",
+                "type": "bool",
+                "help_text": "When true, the bot sends a direct message to a user when a todo is assigned to them or taken away from them.",
+                "default": true
+            },
+            {
+                "key": "MaxDoneTodosPerChannel",
+                "display_name": "Completed todos kept per channel:",
+                "type": "number",
+                "help_text": "How many completed todos each channel keeps. The oldest completed todos beyond this number are deleted.",
+                "default": 500
+            }
+        ]
+    }
+}

@@ -1,0 +1,95 @@
+name: build
+
+# Builds both plugin bundles (Mattermost 12+ and Mattermost 11), checks what is inside them,
+# and uploads them as one artifact.
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: Version to stamp into the bundles; defaults to plugin.json's.
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: webapp/.nvmrc
+          cache: npm
+          cache-dependency-path: webapp/package-lock.json
+
+      - name: Build server
+        run: |
+          mkdir -p server/dist
+          for platform in linux-amd64 linux-arm64 darwin-amd64 darwin-arm64 windows-amd64; do
+            os="${platform%-*}"; arch="${platform#*-}"; ext=""
+            [ "$os" = windows ] && ext=".exe"
+            CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags "-s -w" \
+              -o "server/dist/plugin-$platform$ext" ./server
+          done
+
+      - name: Build webapp for both targets
+        working-directory: webapp
+        run: |
+          npm ci
+          for target in mm11 mm12; do
+            MM_TARGET="$target" npm run build
+            rm -rf "dist-$target"
+            mv dist "dist-$target"
+          done
+
+      - name: Check the bundles use the right JSX runtime
+        working-directory: webapp
+        run: |
+          if grep -q 'ReactJSXRuntime' dist-mm11/main.js; then
+            echo "mm11 bundle references ReactJSXRuntime, which Mattermost 11 does not provide"; exit 1
+          fi
+          grep -q 'ReactJSXRuntime' dist-mm12/main.js || { echo "mm12 bundle does not use the host JSX runtime"; exit 1; }
+          for target in mm11 mm12; do
+            # React itself must come from the host, never be bundled: two Reacts break hooks.
+            if grep -q 'react.production' "dist-$target/main.js" || grep -q '__SECRET_INTERNALS' "dist-$target/main.js"; then
+              echo "$target bundle contains a copy of React"; exit 1
+            fi
+          done
+
+      - name: Bundle
+        run: |
+          chmod +x build/bundle.sh
+          build/bundle.sh mm12 "${{ inputs.version }}"
+          build/bundle.sh mm11 "${{ inputs.version }}"
+          ls -l dist/*.tar.gz
+
+      - name: Check the bundles' contents
+        run: |
+          id="$(node -p "require('./plugin.json').id")"
+          for target in mm11 mm12; do
+            archive="$(ls dist/*-$target.tar.gz)"
+            listing="$(tar -tzf "$archive")"
+            for path in plugin.json webapp/dist/main.js assets/icon.svg public/app-bar-icon.png LICENSE NOTICE \
+                server/dist/plugin-linux-amd64 server/dist/plugin-linux-arm64 server/dist/plugin-darwin-amd64 \
+                server/dist/plugin-darwin-arm64 server/dist/plugin-windows-amd64.exe; do
+              echo "$listing" | grep -qx "$id/$path" || { echo "$archive lacks $path"; exit 1; }
+            done
+            if echo "$listing" | grep -Eq '(\.map|\.go|node_modules/|\.test\.)'; then
+              echo "$archive contains files that do not belong in a bundle:"; echo "$listing" | grep -E '(\.map|\.go|node_modules/|\.test\.)'; exit 1
+            fi
+            want_min="12.0.0"; [ "$target" = mm11 ] && want_min="11.0.0"
+            min="$(tar -xOzf "$archive" "$id/plugin.json" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s).min_server_version))')"
+            [ "$min" = "$want_min" ] || { echo "$archive: min_server_version $min, want $want_min"; exit 1; }
+            echo "$archive: ok ($(du -h "$archive" | cut -f1))"
+          done
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: plugin-bundles
+          path: dist/*.tar.gz
+          if-no-files-found: error
