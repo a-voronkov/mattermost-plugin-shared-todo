@@ -196,7 +196,7 @@ func TestAssignNotifiesAndIndexes(t *testing.T) {
 	assert.Equal(t, "team", mine[0].TeamName)
 
 	// Reassign to alice: bob is told and loses it; alice assigned it to herself, so no DM to her.
-	_, err = f.svc.Assign(f.bob.Id, f.town.Id, todo.ID, f.alice.Id)
+	_, err = f.svc.Assign(f.alice.Id, f.town.Id, todo.ID, f.alice.Id)
 	require.NoError(t, err)
 	dms = f.api.dmsTo(f.bob.Id)
 	require.Len(t, dms, 2)
