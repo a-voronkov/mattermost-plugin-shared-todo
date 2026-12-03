@@ -1,0 +1,9 @@
+{
+  "name": "mattermost-plugin-shared-todo-e2e",
+  "private": true,
+  "description": "End-to-end check of the plugin bundles on real Mattermost servers; run by CI, see run.sh.",
+  "type": "module",
+  "dependencies": {
+    "playwright": "1.57.0"
+  }
+}

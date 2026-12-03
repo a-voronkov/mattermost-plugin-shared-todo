@@ -1,6 +1,7 @@
 name: build
 
-# Builds both plugin bundles (Mattermost 12+ and Mattermost 11) and uploads them as one artifact.
+# Builds both plugin bundles (Mattermost 12+ and Mattermost 11), checks what is inside them,
+# and uploads them as one artifact.
 on:
   workflow_call:
     inputs:
@@ -16,11 +17,11 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version-file: webapp/.nvmrc
           cache: npm
@@ -53,6 +54,12 @@ jobs:
             echo "mm11 bundle references ReactJSXRuntime, which Mattermost 11 does not provide"; exit 1
           fi
           grep -q 'ReactJSXRuntime' dist-mm12/main.js || { echo "mm12 bundle does not use the host JSX runtime"; exit 1; }
+          for target in mm11 mm12; do
+            # React itself must come from the host, never be bundled: two Reacts break hooks.
+            if grep -q 'react.production' "dist-$target/main.js" || grep -q '__SECRET_INTERNALS' "dist-$target/main.js"; then
+              echo "$target bundle contains a copy of React"; exit 1
+            fi
+          done
 
       - name: Bundle
         run: |
@@ -61,7 +68,27 @@ jobs:
           build/bundle.sh mm11 "${{ inputs.version }}"
           ls -l dist/*.tar.gz
 
-      - uses: actions/upload-artifact@v4
+      - name: Check the bundles' contents
+        run: |
+          id="$(node -p "require('./plugin.json').id")"
+          for target in mm11 mm12; do
+            archive="$(ls dist/*-$target.tar.gz)"
+            listing="$(tar -tzf "$archive")"
+            for path in plugin.json webapp/dist/main.js assets/icon.svg public/app-bar-icon.png LICENSE NOTICE \
+                server/dist/plugin-linux-amd64 server/dist/plugin-linux-arm64 server/dist/plugin-darwin-amd64 \
+                server/dist/plugin-darwin-arm64 server/dist/plugin-windows-amd64.exe; do
+              echo "$listing" | grep -qx "$id/$path" || { echo "$archive lacks $path"; exit 1; }
+            done
+            if echo "$listing" | grep -Eq '(\.map|\.go|node_modules/|\.test\.)'; then
+              echo "$archive contains files that do not belong in a bundle:"; echo "$listing" | grep -E '(\.map|\.go|node_modules/|\.test\.)'; exit 1
+            fi
+            want_min="12.0.0"; [ "$target" = mm11 ] && want_min="11.0.0"
+            min="$(tar -xOzf "$archive" "$id/plugin.json" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s).min_server_version))')"
+            [ "$min" = "$want_min" ] || { echo "$archive: min_server_version $min, want $want_min"; exit 1; }
+            echo "$archive: ok ($(du -h "$archive" | cut -f1))"
+          done
+
+      - uses: actions/upload-artifact@v7
         with:
           name: plugin-bundles
           path: dist/*.tar.gz
