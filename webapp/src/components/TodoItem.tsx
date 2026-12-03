@@ -172,6 +172,13 @@ export function TodoItem({
     // Only the latest opening's answer counts: a slower answer for a picker that was closed or
     // reopened since must not replace the list or close the newer one.
     const pickerRequest = useRef(0);
+    // Leaving the tree pickers (closing, or opening the assignee picker) also retires their
+    // request, so its late failure cannot close whatever is open now.
+    useEffect(() => {
+        if (pickerMode !== 'add-existing' && pickerMode !== 'make-parent') {
+            pickerRequest.current++;
+        }
+    }, [pickerMode]);
     const openTreePicker = (mode: 'add-existing' | 'make-parent') => {
         openPicker(mode);
         setFullTodos(null);
