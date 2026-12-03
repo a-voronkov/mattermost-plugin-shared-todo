@@ -1,18 +1,21 @@
 import type {AssignedResponse, PluginState, RhsTab, Todo, TodoListResponse, TodoViewStatus, UserProfile} from './types';
 
-export const CHANNEL_REQUESTED = 'shared-todo/channel-requested' as const;
-export const CHANNEL_RECEIVED = 'shared-todo/channel-received' as const;
-export const CHANNEL_FAILED = 'shared-todo/channel-failed' as const;
-export const ASSIGNED_REQUESTED = 'shared-todo/assigned-requested' as const;
-export const ASSIGNED_RECEIVED = 'shared-todo/assigned-received' as const;
-export const ASSIGNED_FAILED = 'shared-todo/assigned-failed' as const;
-export const TODO_UPSERTED = 'shared-todo/todo-upserted' as const;
-export const TODO_DELETED = 'shared-todo/todo-deleted' as const;
-export const SET_TAB = 'shared-todo/set-tab' as const;
-export const OPEN_ADD_FORM = 'shared-todo/open-add-form' as const;
-export const CLOSE_ADD_FORM = 'shared-todo/close-add-form' as const;
-export const USERS_RECEIVED = 'shared-todo/users-received' as const;
-export const DISMISS_ERROR = 'shared-todo/dismiss-error' as const;
+// Wire protocol v1 belongs to the paginated state schema. Old bundle closures can
+// still dispatch after a live upgrade: never reuse their unversioned action names.
+// Bump this namespace with future incompatible state/action payload changes.
+export const CHANNEL_REQUESTED = 'shared-todo/v1/channel-requested' as const;
+export const CHANNEL_RECEIVED = 'shared-todo/v1/channel-received' as const;
+export const CHANNEL_FAILED = 'shared-todo/v1/channel-failed' as const;
+export const ASSIGNED_REQUESTED = 'shared-todo/v1/assigned-requested' as const;
+export const ASSIGNED_RECEIVED = 'shared-todo/v1/assigned-received' as const;
+export const ASSIGNED_FAILED = 'shared-todo/v1/assigned-failed' as const;
+export const TODO_UPSERTED = 'shared-todo/v1/todo-upserted' as const;
+export const TODO_DELETED = 'shared-todo/v1/todo-deleted' as const;
+export const SET_TAB = 'shared-todo/v1/set-tab' as const;
+export const OPEN_ADD_FORM = 'shared-todo/v1/open-add-form' as const;
+export const CLOSE_ADD_FORM = 'shared-todo/v1/close-add-form' as const;
+export const USERS_RECEIVED = 'shared-todo/v1/users-received' as const;
+export const DISMISS_ERROR = 'shared-todo/v1/dismiss-error' as const;
 
 export const channelRequested = (channelId: string, status: TodoViewStatus, limit: number) => ({type: CHANNEL_REQUESTED, channelId, status, limit});
 export const channelReceived = (status: TodoViewStatus, limit: number, response: TodoListResponse) => ({type: CHANNEL_RECEIVED, status, limit, response});
