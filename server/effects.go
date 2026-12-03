@@ -17,6 +17,8 @@ const (
 	noticeCreated    = "created"
 	noticeReopened   = "reopened"
 	noticeDeleted    = "deleted"
+	// noticeRecurring goes to the assignee of a todo a recurring series created.
+	noticeRecurring = "recurring"
 )
 
 // noticeGroup is one message to send: the todos of one kind for one recipient (a DM) or for
@@ -95,6 +97,12 @@ func (s *Service) afterApply(actorID string, channel *model.Channel, ch *change)
 	if ch.unchanged {
 		return
 	}
+	if ch.seriesChanged() {
+		s.afterSeriesChange(channel, ch)
+	}
+	if !ch.todosChanged() {
+		return
+	}
 	var created []*Todo
 	for _, id := range ch.created {
 		if t, _ := ch.list.Find(id); t != nil {
@@ -137,7 +145,13 @@ func (s *Service) collectNotices(ch *change, created, modified []*Todo) *notices
 	notifyAssignee := s.config().notifyAssignee()
 	n := newNotices()
 	for _, t := range created {
-		if notifyAssignee && t.IsOpen() {
+		switch {
+		case !notifyAssignee || !t.IsOpen():
+		case t.SeriesID != "":
+			// An instance tells its assignee that the time has come, even when they set the
+			// series up themselves: that reminder is the point of a recurring todo.
+			n.dm(t.AssigneeID, noticeRecurring, t)
+		default:
 			n.dm(t.AssigneeID, noticeAssigned, t)
 		}
 		n.thread(noticeCreated, t)

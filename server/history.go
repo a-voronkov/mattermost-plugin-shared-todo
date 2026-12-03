@@ -64,6 +64,9 @@ var trackedFields = []struct {
 	// Set once, on creation; recorded so that a todo a bot created for someone says so.
 	{"creator_id", func(t *Todo) any { return t.CreatorID }},
 	{"created_via", func(t *Todo) any { return t.CreatedVia }},
+	// Set once, on creation by a recurring series.
+	{"series_id", func(t *Todo) any { return t.SeriesID }},
+	{"occurrence_at", func(t *Todo) any { return t.OccurrenceAt }},
 }
 
 // historyChanges returns the tracked fields that differ between before and after. A nil
@@ -76,7 +79,7 @@ func historyChanges(before, after *Todo) map[string]FieldChange {
 	for _, f := range trackedFields {
 		to := f.get(after)
 		if before == nil {
-			if to != "" && to != false {
+			if to != "" && to != false && to != int64(0) {
 				changes[f.name] = FieldChange{From: nil, To: to}
 			}
 			continue

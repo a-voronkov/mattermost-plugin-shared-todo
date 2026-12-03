@@ -78,6 +78,10 @@ type Todo struct {
 	// CommentCount is the number of the todo's comments. Comments are not part of the todo's
 	// content: adding one changes neither Revision nor UpdateAt (see comments.go).
 	CommentCount int `json:"comment_count,omitempty"`
+	// SeriesID is the recurring series that created the todo, and OccurrenceAt (ms) the
+	// occurrence it is for; both "" / 0 for a todo somebody created directly.
+	SeriesID     string `json:"series_id,omitempty"`
+	OccurrenceAt int64  `json:"occurrence_at,omitempty"`
 }
 
 // validStatus reports whether status is one of the known statuses.
@@ -141,9 +145,26 @@ func (t *Todo) setStatus(status, reason string, now int64, by string, auto bool)
 }
 
 // ChannelTodos is the stored list of one channel. Rev grows with every stored write.
+//
+// Series, the channel's recurring series, live in the same value so that creating an instance
+// and advancing its series is one atomic write: an occurrence can never yield two instances.
 type ChannelTodos struct {
-	Rev   int64   `json:"rev"`
-	Todos []*Todo `json:"todos"`
+	Rev    int64     `json:"rev"`
+	Todos  []*Todo   `json:"todos"`
+	Series []*Series `json:"series,omitempty"`
+}
+
+// FindSeries returns the series with the given id and its index, or nil and -1.
+func (c *ChannelTodos) FindSeries(seriesID string) (*Series, int) {
+	if seriesID == "" {
+		return nil, -1
+	}
+	for i, s := range c.Series {
+		if s.ID == seriesID {
+			return s, i
+		}
+	}
+	return nil, -1
 }
 
 // FindByExternalRef returns the todo with the given external reference, or nil.

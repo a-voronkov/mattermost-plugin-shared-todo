@@ -3,11 +3,13 @@ package main
 import (
 	"net/http"
 	"sync"
+	"time"
 
 	"github.com/gorilla/mux"
 	"github.com/mattermost/mattermost/server/public/model"
 	"github.com/mattermost/mattermost/server/public/plugin"
 	"github.com/mattermost/mattermost/server/public/pluginapi"
+	"github.com/mattermost/mattermost/server/public/pluginapi/cluster"
 	"github.com/pkg/errors"
 )
 
@@ -21,10 +23,13 @@ type Plugin struct {
 	botIDLock sync.RWMutex
 	botID     string
 
-	store    *Store
-	notifier *Notifier
-	service  *Service
-	router   *mux.Router
+	store     *Store
+	notifier  *Notifier
+	service   *Service
+	router    *mux.Router
+	scheduler *Scheduler
+	// recurringJob runs scheduler.Tick every minute on one node of the cluster.
+	recurringJob *cluster.Job
 }
 
 func (p *Plugin) getBotID() string {
@@ -55,6 +60,23 @@ func (p *Plugin) OnActivate() error {
 
 	if err := p.API.RegisterCommand(getCommand()); err != nil {
 		return errors.Wrap(err, "failed to register the /todo command")
+	}
+
+	p.scheduler = NewScheduler(p.API, p.store, p.service)
+	job, err := cluster.Schedule(p.API, "recurring_todos", cluster.MakeWaitForRoundedInterval(time.Minute), p.scheduler.Tick)
+	if err != nil {
+		return errors.Wrap(err, "failed to schedule recurring todos")
+	}
+	p.recurringJob = job
+	return nil
+}
+
+// OnDeactivate stops the scheduler of recurring todos.
+func (p *Plugin) OnDeactivate() error {
+	if p.recurringJob != nil {
+		if err := p.recurringJob.Close(); err != nil {
+			return errors.Wrap(err, "failed to stop the recurring todo scheduler")
+		}
 	}
 	return nil
 }

@@ -52,6 +52,8 @@ type Todo struct {
     Revision      int64  `json:"revision"`                 // +1 on every change, automatic ones included
     UpdatedBy     string `json:"updated_by,omitempty"`     // actor of the last change
     CommentCount  int    `json:"comment_count,omitempty"`  // number of comments; not part of the revision
+    SeriesID      string `json:"series_id,omitempty"`      // the recurring series that created it
+    OccurrenceAt  int64  `json:"occurrence_at,omitempty"`  // ms, the occurrence it was created for
 }
 
 type Comment struct {
@@ -88,6 +90,57 @@ These events are sent after every added or deleted comment, even when the count 
 it was (one comment added while another was deleted) or could not be updated: a client
 showing a todo's comments reloads them on such an event, not only when `comment_count`
 changes. Comments are deleted with their todo (also when it is pruned).
+
+### Recurring todos
+
+A **series** is a todo template (message, description, assignee, `auto_complete`) plus a
+schedule. When an occurrence comes, the plugin's scheduler creates an ordinary todo from the
+template — an **instance**, with `series_id` and `occurrence_at` — in the channel's active list.
+Instances are edited, closed and deleted like any todo; deleting a series leaves them.
+
+```go
+type Schedule struct {
+    Freq      string    `json:"freq"`                 // "daily" | "weekly" | "monthly"
+    Interval  int       `json:"interval"`             // 1..99: every N days/weeks/months
+    Weekdays  []string  `json:"weekdays,omitempty"`   // weekly: "MO".."SU", at least one
+    MonthDays []int     `json:"month_days,omitempty"` // monthly by date: 1..31, -1 = last day
+    MonthNth  *MonthNth `json:"month_nth,omitempty"`  // monthly: {"ordinal": 1..4 | -1, "weekday": "MO".."SU"}
+    Times     []string  `json:"times"`                // "HH:MM", 1..24 of them
+    Timezone  string    `json:"timezone"`             // IANA; default the creator's Mattermost time zone, else UTC
+    Start     string    `json:"start"`                // "YYYY-MM-DD" in Timezone; default today
+    Until     string    `json:"until,omitempty"`      // "YYYY-MM-DD" in Timezone, inclusive
+}
+
+type Series struct {
+    ID, ChannelID, Message, Description, AssigneeID string
+    AutoComplete, Paused                           bool
+    Schedule                                       Schedule
+    CreatorID, CreatedVia                          string // as for todos
+    CreateAt, UpdateAt, Revision                   int64
+    UpdatedBy                                      string
+    // Scheduler bookkeeping, not part of the revision:
+    NextAt         int64  // next occurrence to handle; 0 = paused or finished
+    LastAt         int64  // last occurrence handled
+    LastTodoID     string // last instance created
+    LastSkippedAt  int64  // last occurrence that created nothing ...
+    LastSkipReason string // ... and why: previous_active | too_many_todos | channel_archived | error
+}
+```
+
+The rule is the RRULE subset of RFC 5545 that calendar apps offer: `daily` counts days from
+`start`; `weekly` counts weeks from the Monday of `start`'s week (`WKST=MO`); `monthly` counts
+months from `start`'s month, and days 29–31 do not occur in months without them (`-1` is the last
+day). Each matching day occurs at every entry of `times`, wall clock in `timezone`; a time skipped
+by a DST change moves forward by the gap, a time that occurs twice means the first one.
+
+The scheduler (a `pluginapi/cluster` job, once a minute, one node of a cluster) fires each due
+series in one write of the channel list: it takes the **latest** occurrence that has come (a
+downtime yields one instance, not one per missed occurrence), moves `next_at` past now, and
+creates the instance — unless the series' previous instance is still active, the channel has 1000
+active todos or is archived; then the occurrence is skipped and recorded. An assignee who can no
+longer be assigned todos in the channel is left out of the instance. Because the series is stored
+in the channel's list, an occurrence never yields two instances. The plugin's bot is the actor
+of an instance's creation; its creator is the series' creator.
 
 ### Statuses
 
@@ -147,6 +200,13 @@ Todos of a channel form trees through `parent_id`:
   failure is logged but does not fail the channel list; the next load retries. There is no
   process-local repair queue to lose on restart. Until the affected user loads that channel,
   a missing ref can still be absent from "Assigned to me" and the daily summary.
+- The channel's recurring series are in the same value, `"series": [Series…]`, at most 100.
+- `rec_idx` — JSON `{"rev": n, "channels": {"<channel id>": {"next_at": ms, "rev": n}}}`, the
+  scheduler's hint: the earliest `next_at` per channel, from the channel list revision `rev`. A
+  write that may make a series due earlier first lowers the entry (never raises it); after every
+  write of a channel's series the entry is set from the stored list, unless it already describes
+  a newer revision. An entry too early costs one read; once an hour the scheduler re-reads every
+  indexed channel, repairing an entry left late by a request that died midway.
 - `cmt_<todoID>` — JSON `{"channel_id", "comments": [Comment…]}`, oldest first, at most 500
   comments and 2 MiB.
   Kept apart from `ch_<channelID>` so that the list, read and written whole by every change,
@@ -202,6 +262,10 @@ to finding nothing). Codes:
 | `in_progress` | 409 | a request with the same key is still running |
 | `busy` | 409 | concurrent writers kept winning the race; nothing changed, retry the same request |
 | `too_many_comments` | 409 | the todo already has 500 comments |
+| `too_many_series` | 409 | the channel already has 100 recurring series |
+| `previous_active` | 409 | `run` of a series whose last instance is still active; `todo` is that instance |
+
+A `revision_mismatch` about a series carries the stored series as `series` instead of `todo`.
 
 `operation` is the index of the failing operation of a batch (absent elsewhere). The `todo`
 of an error is always the todo as stored, never as the failed batch had changed it; two
@@ -282,6 +346,15 @@ duplicate.
 | `POST /channels/{channel_id}/todos/{todo_id}/assign` | `{"assignee_id": "<user id>" \| "", "expected_revision"?}` | Todo |
 | `DELETE /channels/{channel_id}/todos/{todo_id}?expected_revision=n` | — | `204` |
 | `GET /channels/{channel_id}/members?term=<text>` | — | `[{"id","username","first_name","last_name","nickname","is_bot"?}]`, at most 50 active channel members matching `term` (the first 50 by username if empty), bots included except `shared-todo`; `first_name`/`last_name` are empty when the server's `PrivacySettings.ShowFullName` is off |
+| `GET /channels/{channel_id}/todos?series_id=…` | — | same shape, the instances of the series, any status |
+| `GET /channels/{channel_id}/recurring` | — | `{"channel_id", "series": [SeriesView], "can_write"}`, oldest first |
+| `POST /channels/{channel_id}/recurring` | `{"message", "description"?, "assignee_id"?, "auto_complete"?, "schedule", "paused"?, "creator_id"?}` | `201` SeriesView |
+| `GET /channels/{channel_id}/recurring/{series_id}` | — | SeriesView |
+| `PATCH /channels/{channel_id}/recurring/{series_id}` | `{"message"?, "description"?, "assignee_id"?, "auto_complete"?, "schedule"?, "expected_revision"?}` | SeriesView; a new `schedule` (replaced whole) counts from now, a new template applies to later instances |
+| `POST /channels/{channel_id}/recurring/{series_id}/pause` \| `/resume` | `{"expected_revision"?}` or none | SeriesView; resuming continues from now, nothing missed meanwhile is created |
+| `POST /channels/{channel_id}/recurring/{series_id}/run` | none | `201` Todo: an instance now, outside the schedule; `409 previous_active` |
+| `DELETE /channels/{channel_id}/recurring/{series_id}?expected_revision=n` | — | `204`; the instances stay |
+| `POST /recurring/preview` | `{"schedule", "count"? (1–10, default 5)}` | `{"schedule" (normalized), "rrule", "summary", "next": [ms]}` |
 | `GET /assigned?reminder=true\|false&limit=n&offset=n` | — | `{"todos": [AssignedTodo], "total": n}` — active todos assigned to the requesting user across all channels, newest first. `reminder=true` triggers the once-a-day bot summary (as upstream; client sends `X-Timezone-Offset` in minutes) |
 
 ### Batches
@@ -344,6 +417,7 @@ One event per request, however many todos it changed.
 | Event | Broadcast | Data | Client reaction |
 |---|---|---|---|
 | `todos_changed` | channel members (`WebsocketBroadcast.ChannelId`) | `{"channel_id", "channel_revision": n, "actor_id", "todo_ids", "deleted_ids", "revisions"}` — `todo_ids` (created and changed) and `deleted_ids` (deleted and pruned) are comma-separated, `revisions` is a JSON object `{id: revision}` encoded as a string (plugin events carry only strings and numbers) | refetch that channel's list (or just the changed todos) if it is displayed; a gap in `channel_revision` means events were missed |
+| `recurring_changed` | channel members | `{"channel_id", "channel_revision", "series_ids", "deleted_ids"}` (comma-separated) after every change of the channel's series, the scheduler's included | refetch the series if shown, and the list's `series_count` |
 | `assigned_changed` | one user (`UserId`) | `{}` | refetch "Assigned to me" if it is loaded. Sent to the assignees, before and after, of every created, changed or deleted todo and of its parents, whose subtask progress changed |
 
 ## Notifications (bot `shared-todo`)
@@ -361,6 +435,9 @@ limit and says how many more there are; every bot post is cut to the limit as a 
 - When someone other than its creator completes, cancels or blocks a todo (directly, or
   automatically because they finished its last subtask), the creator gets a DM; the
   blocked one includes the reason. Moving between `open` and `in_progress` sends nothing.
+- A todo created by a recurring series sends its assignee "It is time for a recurring todo…"
+  (same setting), also when the assignee set the series up: that reminder is its point. A `run`
+  by the assignee themselves sends nothing.
 - DMs go only to users who can still read the channel (a creator or former assignee may
   have left it).
 - If `reply_to_thread` is set, the bot replies in the original post's thread when
@@ -432,6 +509,13 @@ at most 50 lines of 200 characters each and say how many more there are.
   Auto-completed todos show "Closed automatically" next to who/when.
 - Add form: message, description, assignee picker (channel members via
   `/channels/{id}/members`), "Reply in thread" checkbox when created from a post.
+- Recurring todos: the header's "+ Add todo" is a split button whose `▾` offers "Add recurring
+  todo…". The recurring form (also for editing) has the template fields and the schedule:
+  "Repeat every N day/week/month", weekday toggles, day of month or Nth weekday, time chips, time
+  zone, start and optional end date, and a live summary with the next occurrences from
+  `/recurring/preview`. Below the Channel tab, "Show recurring (n)" lists the series with their
+  summary, next occurrence or Paused/Finished, a warning when the last occurrence was skipped,
+  and Edit, Create now, Pause/Resume, Delete. Instances show a `↻` mark.
 - UI strings in English and Russian by the current user's locale.
 - No bundled React-dependent UI libraries (no react-bootstrap, react-select,
   mattermost-redux): only host externals (`react`, `react-dom`, `redux`,

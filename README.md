@@ -24,6 +24,7 @@ app are rewritten for that model; the parts that follow the original are credite
 | Completed todos | Disappear | Kept and shown on request, can be reopened |
 | Structure | Flat | Subtask trees, up to 10 levels, optional automatic completion |
 | Automation | — | REST API for agents: atomic batches, idempotent retries, revisions, history |
+| Recurring todos | — | Daily, weekly or monthly schedules, several times a day, in any time zone |
 | Mattermost versions | One build | A bundle for 12+ (React 19) and one for 11.x (React 18) |
 
 ## What it does
@@ -41,6 +42,11 @@ app are rewritten for that model; the parts that follow the original are credite
   count). While editing a todo that has subtasks you can tick **Close when all subtasks
   are done**: the parent then completes by itself when its last subtask is done, and
   reopens if one of them is reopened.
+- **Recurring todos.** "Add recurring todo…" (the arrow next to **Add todo**) sets up a todo
+  that appears in the list by itself: every N days, on chosen weekdays, on a day of the month
+  or its Nth weekday, at one or more times of day, in your time zone. While the previous one is
+  still open, the next is skipped. **Show recurring** below the list shows them, to edit, pause,
+  run now or delete.
 - **Assigned to me** collects your active todos from all channels; once a day the bot can
   send you a summary of them.
 - **Todos from posts.** "Add todo" in a post's menu fills the todo from the post; the bot can

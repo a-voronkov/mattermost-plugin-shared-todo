@@ -20,6 +20,10 @@ const (
 	codeBusy = "busy"
 	// codeTooManyComments: the todo already has MaxCommentsPerTodo comments.
 	codeTooManyComments = "too_many_comments"
+	// codeTooManySeries: the channel already has MaxSeriesPerChannel recurring series.
+	codeTooManySeries = "too_many_series"
+	// codePreviousActive: a recurring series' last instance is still active.
+	codePreviousActive = "previous_active"
 )
 
 // apiError is an error with an HTTP status that is safe to show to the user.
@@ -34,6 +38,10 @@ type apiError struct {
 	// service renders it for the caller as View.
 	todo *Todo
 	View *TodoView
+	// series is the stored series the error is about (revision_mismatch of a series); the
+	// service renders it for the caller as SeriesView.
+	series     *Series
+	SeriesView *SeriesView
 }
 
 func (e *apiError) Error() string {
