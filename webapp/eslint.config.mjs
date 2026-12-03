@@ -6,6 +6,15 @@ export default [
     {ignores: ['dist/**', 'node_modules/**']},
     ...tseslint.configs.recommended,
     {
+        // Node build and test configuration: CommonJS by necessity.
+        files: ['**/*.cjs'],
+        languageOptions: {
+            sourceType: 'commonjs',
+            globals: {require: 'readonly', module: 'writable', __dirname: 'readonly', process: 'readonly'},
+        },
+        rules: {'@typescript-eslint/no-require-imports': 'off'},
+    },
+    {
         files: ['**/*.{ts,tsx}'],
         languageOptions: {
             parser: tseslint.parser,

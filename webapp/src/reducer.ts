@@ -31,7 +31,7 @@ export const initialState: PluginState = {
     channels: {},
     assigned: {todos: [], loading: false, error: '', loaded: false},
     rhsTab: 'channel',
-    addForm: {open: false, prefillMessage: '', post_id: ''},
+    addForm: {open: false, prefillMessage: '', post_id: '', parent_id: ''},
     showCompleted: storedShowCompleted(),
     users: {},
 };
@@ -123,9 +123,9 @@ export function reducer(state: PluginState = initialState, action: PluginAction)
         }
         return {...state, showCompleted: action.show};
     case OPEN_ADD_FORM:
-        return {...state, rhsTab: 'channel', addForm: {open: true, prefillMessage: action.prefillMessage, post_id: action.postId}};
+        return {...state, rhsTab: 'channel', addForm: {open: true, prefillMessage: action.prefillMessage, post_id: action.postId, parent_id: action.parentId}};
     case CLOSE_ADD_FORM:
-        return {...state, addForm: {open: false, prefillMessage: '', post_id: ''}};
+        return {...state, addForm: {open: false, prefillMessage: '', post_id: '', parent_id: ''}};
     case USERS_RECEIVED:
         return {...state, users: {...state.users, ...Object.fromEntries(action.users.map((user) => [user.id, user]))}};
     case DISMISS_ERROR:

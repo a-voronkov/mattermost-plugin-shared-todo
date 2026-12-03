@@ -20,6 +20,8 @@ const openTodo: Todo = {
     create_at: Date.UTC(2024, 0, 2),
     update_at: Date.UTC(2024, 0, 2),
     can_delete: false,
+    subtask_count: 0,
+    subtask_done_count: 0,
 };
 
 const handlers = {
@@ -27,6 +29,8 @@ const handlers = {
     onEdit: jest.fn(),
     onAssign: jest.fn(),
     onDelete: jest.fn(),
+    onAddSubtask: jest.fn(),
+    onSetParent: jest.fn(),
     onError: jest.fn(),
 };
 
@@ -46,5 +50,23 @@ describe('TodoItem', () => {
         expect(screen.getByText(/Completed by @maria/)).not.toBeNull();
         expect(screen.getByRole('checkbox', {name: 'Reopen todo'})).not.toBeNull();
         expect(container.querySelector('.shared-todo-item--done')).not.toBeNull();
+    });
+
+    it('shows auto-complete in edit mode only for todos with subtasks', () => {
+        const parent = {...openTodo, subtask_count: 1, subtask_done_count: 0, auto_complete: true};
+        const {rerender} = render(<TodoItem todo={parent} canWrite={true} siteURL='' locale='en' users={users} t={getTranslator('en')} {...handlers}/>);
+        fireEvent.click(screen.getByRole('button', {name: 'Todo actions'}));
+        fireEvent.click(screen.getByRole('menuitem', {name: 'Edit'}));
+        expect((screen.getByRole('checkbox', {name: 'Close when all subtasks are done'}) as HTMLInputElement).checked).toBe(true);
+
+        rerender(<TodoItem todo={{...openTodo, subtask_count: 0}} canWrite={true} siteURL='' locale='en' users={users} t={getTranslator('en')} {...handlers}/>);
+        expect(screen.queryByRole('checkbox', {name: 'Close when all subtasks are done'})).toBeNull();
+    });
+
+    it('labels automatically completed todos and assigned subtasks', () => {
+        const done = {...openTodo, parent_id: 'parent-1', status: 'done' as const, auto_completed: true, completed_at: Date.UTC(2024, 0, 3), completed_by: 'finisher'};
+        render(<TodoItem todo={done} assignedView={true} canWrite={true} siteURL='' locale='en' users={users} t={getTranslator('en')} {...handlers}/>);
+        expect(screen.getByText(/Closed automatically/)).not.toBeNull();
+        expect(screen.getByText(/subtask/)).not.toBeNull();
     });
 });

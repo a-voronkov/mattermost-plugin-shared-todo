@@ -12,13 +12,16 @@ interface Props {
     siteURL: string;
     prefillMessage: string;
     postId: string;
+    parentId: string;
+    parentMessage?: string;
     users: Record<string, UserProfile | undefined>;
     t: Translator;
     onSubmit: (input: CreateTodoInput) => Promise<void>;
     onClose: () => void;
+    onClearParent: () => void;
 }
 
-export function AddTodoForm({channelId, siteURL, prefillMessage, postId, users, t, onSubmit, onClose}: Props): React.ReactElement {
+export function AddTodoForm({channelId, siteURL, prefillMessage, postId, parentId, parentMessage, users, t, onSubmit, onClose, onClearParent}: Props): React.ReactElement {
     const [message, setMessage] = useState(prefillMessage);
     const [description, setDescription] = useState('');
     const [assigneeId, setAssigneeId] = useState('');
@@ -40,6 +43,7 @@ export function AddTodoForm({channelId, siteURL, prefillMessage, postId, users, 
                 message: message.trim(),
                 description: description.trim() || undefined,
                 assignee_id: assigneeId || undefined,
+                parent_id: parentId || undefined,
                 post_id: postId || undefined,
                 reply_to_thread: postId ? reply : undefined,
             });
@@ -62,6 +66,12 @@ export function AddTodoForm({channelId, siteURL, prefillMessage, postId, users, 
 
     return (
         <div className='shared-todo-add-form'>
+            {parentId && (
+                <div className='shared-todo-add-form__parent'>
+                    <span>{t('subtaskOf', {parent: parentMessage || t('unknownTodo')})}</span>
+                    <button type='button' aria-label={t('clearParent')} onClick={onClearParent}>×</button>
+                </div>
+            )}
             <AutoTextarea autoFocus={true} value={message} maxLength={4000} placeholder={t('message')} aria-label={t('message')} onChange={(event) => setMessage(event.target.value)} onKeyDown={onKeyDown}/>
             <AutoTextarea value={description} maxLength={16000} placeholder={t('description')} aria-label={t('description')} onChange={(event) => setDescription(event.target.value)} onKeyDown={onKeyDown}/>
             <div className='shared-todo-add-form__assignee'>

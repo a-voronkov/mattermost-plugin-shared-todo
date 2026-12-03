@@ -83,7 +83,8 @@
     transition: background 0.15s ease;
 
     &:hover { background: rgba(var(--center-channel-color-rgb), 0.04); }
-    &:hover .shared-todo-item__dots { visibility: visible; }
+    &:hover .shared-todo-item__dots,
+    &:focus-within .shared-todo-item__dots { opacity: 1; }
 }
 
 .shared-todo-item--done {
@@ -106,7 +107,28 @@
     &:disabled { cursor: not-allowed; opacity: 0.5; }
 }
 
+.shared-todo-item__tree-control {
+    flex: 0 0 14px;
+    width: 14px;
+    height: 22px;
+}
+.shared-todo-item__chevron {
+    width: 18px;
+    height: 20px;
+    margin-left: -4px;
+    padding: 0;
+    border: 0;
+    border-radius: 3px;
+    background: transparent;
+    color: inherit;
+    font-size: 18px;
+    line-height: 18px;
+}
+.shared-todo-item__chevron:hover { background: rgba(var(--center-channel-color-rgb), 0.08); }
+
 .shared-todo-item__body { min-width: 0; flex: 1; }
+.shared-todo-item__title-row { display: flex; align-items: flex-start; gap: 6px; min-width: 0; }
+.shared-todo-item__title-row .shared-todo-item__message { min-width: 0; flex: 1; }
 .shared-todo-item__message { font-weight: 600; overflow-wrap: anywhere; }
 .shared-todo-item__message p,
 .shared-todo-item__description p { margin: 0; white-space: pre-wrap; }
@@ -114,6 +136,19 @@
 .shared-todo-item__permalink { display: inline-block; margin-top: 5px; color: var(--link-color); font-size: 12px; }
 .shared-todo-item__chips { position: relative; margin-top: 8px; }
 .shared-todo-item__meta { margin-top: 6px; font-size: 11px; opacity: 0.56; }
+.shared-todo-auto-completed { font-weight: 600; }
+.shared-todo-progress,
+.shared-todo-auto-chip {
+    flex: 0 0 auto;
+    padding: 1px 5px;
+    border-radius: 8px;
+    background: rgba(var(--center-channel-color-rgb), 0.09);
+    font-size: 10px;
+    line-height: 16px;
+    text-decoration: none;
+}
+.shared-todo-auto-chip { color: var(--button-bg); font-weight: 600; }
+.shared-todo-subtask-marker { margin-top: 5px; font-size: 11px; opacity: 0.64; }
 
 .shared-todo-user-chip {
     display: inline-flex;
@@ -133,7 +168,7 @@
 
 .shared-todo-menu-wrap { position: relative; }
 .shared-todo-item__dots {
-    visibility: hidden;
+    opacity: 0;
     width: 26px;
     height: 26px;
     padding: 0;
@@ -145,7 +180,8 @@
     line-height: 20px;
 }
 .shared-todo-item__dots[aria-expanded='true'],
-.shared-todo-item__dots:hover { visibility: visible; background: rgba(var(--center-channel-color-rgb), 0.08); }
+.shared-todo-item__dots:hover,
+.shared-todo-item__dots:focus { opacity: 1; background: rgba(var(--center-channel-color-rgb), 0.08); }
 
 .shared-todo-menu,
 .shared-todo-picker {
@@ -180,6 +216,11 @@
 .shared-todo-picker { top: 28px; left: 0; width: min(280px, calc(100vw - 40px)); padding: 8px; }
 .shared-todo-picker input { width: 100%; height: 32px; padding: 5px 8px; border: 1px solid rgba(var(--center-channel-color-rgb), 0.24); border-radius: 4px; background: var(--center-channel-bg); color: inherit; }
 .shared-todo-picker__options { max-height: 220px; overflow-y: auto; margin-top: 6px; }
+.shared-todo-todo-picker { right: 0; left: auto; }
+.shared-todo-picker__options button { display: flex; align-items: center; gap: 8px; }
+.shared-todo-picker__message { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.shared-todo-picker__depth { flex: 0 0 auto; font-size: 10px; opacity: 0.56; }
+.shared-todo-picker__empty { padding: 12px 8px; text-align: center; font-size: 12px; opacity: 0.64; }
 
 .shared-todo-add-form {
     margin: 8px 16px 12px;
@@ -202,8 +243,22 @@
 }
 .shared-todo-add-form textarea:focus,
 .shared-todo-edit textarea:focus { border-bottom-color: var(--button-bg); }
+.shared-todo-add-form__parent {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 6px;
+    padding: 6px 8px;
+    border-radius: 4px;
+    background: rgba(var(--center-channel-color-rgb), 0.08);
+    font-size: 12px;
+}
+.shared-todo-add-form__parent span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.shared-todo-add-form__parent button { border: 0; background: transparent; color: inherit; font-size: 16px; }
 .shared-todo-add-form__assignee { position: relative; margin-top: 10px; }
 .shared-todo-thread-option { display: flex; align-items: center; gap: 7px; margin-top: 10px; font-size: 12px; }
+.shared-todo-auto-option { display: flex; align-items: center; gap: 7px; margin-top: 10px; font-size: 12px; }
 .shared-todo-form__actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px; }
 .shared-todo-form__actions button { min-height: 30px; padding: 0 12px; border: 0; border-radius: 4px; font-weight: 600; }
 
@@ -227,5 +282,5 @@
 .shared-todo-group + .shared-todo-group { margin-top: 12px; }
 
 @media (max-width: 430px) {
-    .shared-todo-item__dots { visibility: visible; }
+    .shared-todo-item__dots { opacity: 1; }
 }

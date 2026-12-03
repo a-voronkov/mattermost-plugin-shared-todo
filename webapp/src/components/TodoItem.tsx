@@ -1,12 +1,14 @@
-import React, {useMemo, useState} from 'react';
+import React, {useEffect, useMemo, useState} from 'react';
 
 import {ApiClient} from '../client';
 import type {Translator} from '../i18n';
 import {displayName} from '../selectors';
-import type {Todo, UserProfile} from '../types';
+import {ancestorIds, descendantIds} from '../tree';
+import type {Todo, UpdateTodoInput, UserProfile} from '../types';
 import {AssigneePicker} from './AssigneePicker';
 import {AutoTextarea} from './AutoTextarea';
 import {Markdown} from './Markdown';
+import {TodoPicker} from './TodoPicker';
 import {UserChip} from './UserChip';
 
 interface Props {
@@ -16,27 +18,71 @@ interface Props {
     locale?: string;
     users: Record<string, UserProfile | undefined>;
     t: Translator;
+    todos?: Todo[];
+    depth?: number;
+    hasChildren?: boolean;
+    collapsed?: boolean;
+    assignedView?: boolean;
+    parentMessage?: string;
+    onToggleCollapse?: () => void;
     onToggle: (todo: Todo) => Promise<void> | void;
-    onEdit: (todo: Todo, message: string, description: string) => Promise<void> | void;
+    onEdit: (todo: Todo, input: UpdateTodoInput) => Promise<void> | void;
     onAssign: (todo: Todo, assigneeId: string) => Promise<void> | void;
     onDelete: (todo: Todo) => Promise<void> | void;
+    onAddSubtask?: (todo: Todo) => void;
+    onSetParent?: (todo: Todo, parentId: string) => Promise<void> | void;
     onError: (message: string) => void;
 }
+
+type PickerMode = 'assignee' | 'add-existing' | 'make-parent' | '';
 
 function errorMessage(error: unknown): string {
     return error instanceof Error ? error.message : String(error);
 }
 
-export function TodoItem({todo, canWrite, siteURL, locale, users, t, onToggle, onEdit, onAssign, onDelete, onError}: Props): React.ReactElement {
+export function TodoItem({
+    todo,
+    canWrite,
+    siteURL,
+    locale,
+    users,
+    t,
+    todos = [],
+    depth = 0,
+    hasChildren = false,
+    collapsed = false,
+    assignedView = false,
+    parentMessage,
+    onToggleCollapse,
+    onToggle,
+    onEdit,
+    onAssign,
+    onDelete,
+    onAddSubtask,
+    onSetParent,
+    onError,
+}: Props): React.ReactElement {
     const [menuOpen, setMenuOpen] = useState(false);
     const [editing, setEditing] = useState(false);
-    const [picking, setPicking] = useState(false);
+    const [pickerMode, setPickerMode] = useState<PickerMode>('');
     const [confirmingDelete, setConfirmingDelete] = useState(false);
     const [message, setMessage] = useState(todo.message);
     const [description, setDescription] = useState(todo.description ?? '');
+    const [autoComplete, setAutoComplete] = useState(Boolean(todo.auto_complete));
+    const [editBaseline, setEditBaseline] = useState({message: todo.message, description: todo.description ?? '', autoComplete: Boolean(todo.auto_complete)});
     const [busy, setBusy] = useState(false);
     const client = useMemo(() => new ApiClient(siteURL), [siteURL]);
     const done = todo.status === 'done';
+    const canManageTree = canWrite && Boolean(onSetParent) && todos.length > 0;
+
+    useEffect(() => {
+        if (!editing) {
+            setMessage(todo.message);
+            setDescription(todo.description ?? '');
+            setAutoComplete(Boolean(todo.auto_complete));
+            setEditBaseline({message: todo.message, description: todo.description ?? '', autoComplete: Boolean(todo.auto_complete)});
+        }
+    }, [editing, todo.auto_complete, todo.description, todo.message]);
 
     const userLabel = (id: string | undefined): string => {
         if (!id) {
@@ -51,7 +97,7 @@ export function TodoItem({todo, canWrite, siteURL, locale, users, t, onToggle, o
         try {
             await operation();
             setMenuOpen(false);
-            setPicking(false);
+            setPickerMode('');
         } catch (error) {
             onError(errorMessage(error));
         } finally {
@@ -59,20 +105,45 @@ export function TodoItem({todo, canWrite, siteURL, locale, users, t, onToggle, o
         }
     };
     const save = () => {
-        const trimmed = message.trim();
-        if (!trimmed) {
+        const trimmedMessage = message.trim();
+        const trimmedDescription = description.trim();
+        if (!trimmedMessage) {
             onError(t('requiredMessage'));
             return;
         }
+        const input: UpdateTodoInput = {};
+        if (trimmedMessage !== editBaseline.message) {
+            input.message = trimmedMessage;
+        }
+        if (trimmedDescription !== editBaseline.description) {
+            input.description = trimmedDescription;
+        }
+        if (todo.subtask_count > 0 && autoComplete !== editBaseline.autoComplete) {
+            input.auto_complete = autoComplete;
+        }
+        if (!Object.keys(input).length) {
+            setEditing(false);
+            return;
+        }
         void run(async () => {
-            await onEdit(todo, trimmed, description.trim());
+            await onEdit(todo, input);
             setEditing(false);
         });
     };
     const cancelEdit = () => {
         setMessage(todo.message);
         setDescription(todo.description ?? '');
+        setAutoComplete(Boolean(todo.auto_complete));
         setEditing(false);
+    };
+    const beginEdit = () => {
+        const baseline = {message: todo.message, description: todo.description ?? '', autoComplete: Boolean(todo.auto_complete)};
+        setMessage(baseline.message);
+        setDescription(baseline.description);
+        setAutoComplete(baseline.autoComplete);
+        setEditBaseline(baseline);
+        setEditing(true);
+        setMenuOpen(false);
     };
     const editKeyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
         if (event.key === 'Escape') {
@@ -83,9 +154,38 @@ export function TodoItem({todo, canWrite, siteURL, locale, users, t, onToggle, o
             save();
         }
     };
+    const openPicker = (mode: PickerMode) => {
+        setPickerMode(mode);
+        setMenuOpen(false);
+    };
+    const excludedIds = useMemo(() => {
+        if (pickerMode === 'add-existing') {
+            return new Set([todo.id, ...ancestorIds(todos, todo.id)]);
+        }
+        if (pickerMode === 'make-parent') {
+            return new Set([todo.id, ...descendantIds(todos, todo.id)]);
+        }
+        return new Set<string>();
+    }, [pickerMode, todo.id, todos]);
 
     return (
-        <article className={`shared-todo-item${done ? ' shared-todo-item--done' : ''}`}>
+        <article
+            className={`shared-todo-item${done ? ' shared-todo-item--done' : ''}`}
+            style={{paddingLeft: 16 + Math.min(depth, 9) * 16}}
+        >
+            <span className='shared-todo-item__tree-control'>
+                {hasChildren ? (
+                    <button
+                        type='button'
+                        className='shared-todo-item__chevron'
+                        aria-label={collapsed ? t('expandSubtasks') : t('collapseSubtasks')}
+                        aria-expanded={!collapsed}
+                        onClick={onToggleCollapse}
+                    >
+                        {collapsed ? '›' : '⌄'}
+                    </button>
+                ) : null}
+            </span>
             <input
                 className='shared-todo-item__checkbox'
                 type='checkbox'
@@ -99,6 +199,12 @@ export function TodoItem({todo, canWrite, siteURL, locale, users, t, onToggle, o
                     <div className='shared-todo-edit'>
                         <AutoTextarea autoFocus={true} value={message} maxLength={4000} aria-label={t('message')} onChange={(event) => setMessage(event.target.value)} onKeyDown={editKeyDown}/>
                         <AutoTextarea value={description} maxLength={16000} aria-label={t('description')} onChange={(event) => setDescription(event.target.value)} onKeyDown={editKeyDown}/>
+                        {todo.subtask_count > 0 && (
+                            <label className='shared-todo-auto-option'>
+                                <input type='checkbox' checked={autoComplete} onChange={(event) => setAutoComplete(event.target.checked)}/>
+                                {t('autoComplete')}
+                            </label>
+                        )}
                         <div className='shared-todo-form__actions'>
                             <button type='button' onClick={cancelEdit}>{t('cancel')}</button>
                             <button type='button' className='primary' disabled={busy} onClick={save}>{t('save')}</button>
@@ -106,9 +212,16 @@ export function TodoItem({todo, canWrite, siteURL, locale, users, t, onToggle, o
                     </div>
                 ) : (
                     <>
-                        <Markdown className='shared-todo-item__message' text={todo.message} siteURL={siteURL}/>
-                        {todo.description && <Markdown className='shared-todo-item__description' text={todo.description} siteURL={siteURL}/>}
+                        <div className='shared-todo-item__title-row'>
+                            <Markdown className='shared-todo-item__message' text={todo.message} siteURL={siteURL}/>
+                            {todo.subtask_count > 0 && <span className='shared-todo-progress'>{todo.subtask_done_count}/{todo.subtask_count}</span>}
+                            {todo.auto_complete && <span className='shared-todo-auto-chip' title={t('autoComplete')}>{t('auto')}</span>}
+                        </div>
+                        {todo.description && (
+                            <Markdown className='shared-todo-item__description' text={todo.description} siteURL={siteURL}/>
+                        )}
                         {todo.post_permalink && <a className='shared-todo-item__permalink' href={todo.post_permalink}>{t('permalink')}</a>}
+                        {assignedView && todo.parent_id && <div className='shared-todo-subtask-marker'>↳ {parentMessage || t('subtask')}</div>}
                         <div className='shared-todo-item__chips'>
                             <UserChip
                                 user={todo.assignee_id ? users[todo.assignee_id] : undefined}
@@ -116,20 +229,21 @@ export function TodoItem({todo, canWrite, siteURL, locale, users, t, onToggle, o
                                 siteURL={siteURL}
                                 t={t}
                                 disabled={!canWrite || busy}
-                                onClick={() => setPicking((open) => !open)}
+                                onClick={() => setPickerMode((mode) => mode === 'assignee' ? '' : 'assignee')}
                             />
-                            {picking && (
+                            {pickerMode === 'assignee' && (
                                 <AssigneePicker
                                     channelId={todo.channel_id}
                                     client={client}
                                     t={t}
-                                    onClose={() => setPicking(false)}
+                                    onClose={() => setPickerMode('')}
                                     onSelect={(user) => void run(() => onAssign(todo, user?.id ?? ''))}
                                 />
                             )}
                         </div>
                         <div className='shared-todo-item__meta'>
                             {done ? t('completedBy', {user: userLabel(todo.completed_by), date: formatDate(todo.completed_at)}) : t('createdBy', {user: userLabel(todo.creator_id), date: formatDate(todo.create_at)})}
+                            {done && todo.auto_completed && <span className='shared-todo-auto-completed'> · {t('closedAutomatically')}</span>}
                         </div>
                     </>
                 )}
@@ -141,9 +255,13 @@ export function TodoItem({todo, canWrite, siteURL, locale, users, t, onToggle, o
                         <div className='shared-todo-menu' role='menu'>
                             {!confirmingDelete && (
                                 <>
-                                    <button type='button' role='menuitem' disabled={!canWrite || busy} onClick={() => { setEditing(true); setMenuOpen(false); }}>{t('edit')}</button>
-                                    <button type='button' role='menuitem' disabled={!canWrite || busy} onClick={() => { setPicking(true); setMenuOpen(false); }}>{t('assign')}</button>
+                                    <button type='button' role='menuitem' disabled={!canWrite || busy} onClick={beginEdit}>{t('edit')}</button>
+                                    <button type='button' role='menuitem' disabled={!canWrite || busy} onClick={() => openPicker('assignee')}>{t('assign')}</button>
                                     {todo.assignee_id && <button type='button' role='menuitem' disabled={!canWrite || busy} onClick={() => void run(() => onAssign(todo, ''))}>{t('unassign')}</button>}
+                                    {canWrite && onAddSubtask && <button type='button' role='menuitem' disabled={busy} onClick={() => { onAddSubtask(todo); setMenuOpen(false); }}>{t('addSubtask')}</button>}
+                                    {canManageTree && <button type='button' role='menuitem' disabled={busy} onClick={() => openPicker('add-existing')}>{t('addExistingSubtask')}</button>}
+                                    {canManageTree && <button type='button' role='menuitem' disabled={busy} onClick={() => openPicker('make-parent')}>{t('makeSubtaskOf')}</button>}
+                                    {canWrite && onSetParent && todo.parent_id && <button type='button' role='menuitem' disabled={busy} onClick={() => void run(() => onSetParent(todo, ''))}>{t('moveTopLevel')}</button>}
                                     {todo.can_delete && <button type='button' role='menuitem' className='danger' disabled={!canWrite || busy} onClick={() => setConfirmingDelete(true)}>{t('delete')}</button>}
                                 </>
                             )}
@@ -155,6 +273,15 @@ export function TodoItem({todo, canWrite, siteURL, locale, users, t, onToggle, o
                                 </div>
                             )}
                         </div>
+                    )}
+                    {(pickerMode === 'add-existing' || pickerMode === 'make-parent') && (
+                        <TodoPicker
+                            todos={todos}
+                            excludedIds={excludedIds}
+                            t={t}
+                            onClose={() => setPickerMode('')}
+                            onSelect={(selected) => void run(() => pickerMode === 'add-existing' ? onSetParent?.(selected, todo.id) : onSetParent?.(todo, selected.id))}
+                        />
                     )}
                 </div>
             )}

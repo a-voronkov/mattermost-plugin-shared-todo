@@ -25,7 +25,7 @@ export const todoUpserted = (todo: Todo, includeDone: boolean) => ({type: TODO_U
 export const todoDeleted = (channelId: string, todoId: string) => ({type: TODO_DELETED, channelId, todoId});
 export const setTab = (tab: RhsTab) => ({type: SET_TAB, tab});
 export const setShowCompleted = (show: boolean) => ({type: SET_SHOW_COMPLETED, show});
-export const openAddForm = (prefillMessage = '', postId = '') => ({type: OPEN_ADD_FORM, prefillMessage, postId});
+export const openAddForm = (prefillMessage = '', postId = '', parentId = '') => ({type: OPEN_ADD_FORM, prefillMessage, postId, parentId});
 export const closeAddForm = () => ({type: CLOSE_ADD_FORM});
 export const usersReceived = (users: UserProfile[]) => ({type: USERS_RECEIVED, users});
 export const dismissError = (target: 'assigned' | string) => ({type: DISMISS_ERROR, target});

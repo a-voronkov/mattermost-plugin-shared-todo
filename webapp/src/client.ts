@@ -1,5 +1,5 @@
 import {pluginId} from './manifest';
-import type {AssignedResponse, CreateTodoInput, Todo, TodoListResponse, UserProfile} from './types';
+import type {AssignedResponse, CreateTodoInput, Todo, TodoListResponse, UpdateTodoInput, UserProfile} from './types';
 
 function sitePath(siteURL: string): string {
     if (!siteURL) {
@@ -70,8 +70,12 @@ export class ApiClient {
         return this.request(`/channels/${encodeURIComponent(channelId)}/todos`, {method: 'POST', body: JSON.stringify(input)});
     }
 
-    editTodo(channelId: string, todoId: string, input: Pick<CreateTodoInput, 'message' | 'description'>): Promise<Todo> {
+    editTodo(channelId: string, todoId: string, input: UpdateTodoInput): Promise<Todo> {
         return this.request(`/channels/${encodeURIComponent(channelId)}/todos/${encodeURIComponent(todoId)}`, {method: 'PATCH', body: JSON.stringify(input)});
+    }
+
+    setParent(channelId: string, todoId: string, parentId: string): Promise<Todo> {
+        return this.request(`/channels/${encodeURIComponent(channelId)}/todos/${encodeURIComponent(todoId)}/parent`, {method: 'POST', body: JSON.stringify({parent_id: parentId})});
     }
 
     assignTodo(channelId: string, todoId: string, assigneeId: string): Promise<Todo> {

@@ -33,7 +33,8 @@ describe('SidebarRight', () => {
                 posts: {posts: {}},
             },
         } as RootState;
-        const store = createStore((state = {...host, [pluginStateKey]: initialState}, action) => ({
+        const initial = {...host, [pluginStateKey]: initialState} as RootState;
+        const store = createStore((state: RootState = initial, action: {type: string}): RootState => ({
             ...state,
             [pluginStateKey]: reducer(state[pluginStateKey] as typeof initialState, action as never),
         }));

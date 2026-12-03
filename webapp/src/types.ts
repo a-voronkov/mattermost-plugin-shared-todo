@@ -5,6 +5,7 @@ export type TodoStatus = 'open' | 'done';
 export interface Todo {
     id: string;
     channel_id: string;
+    parent_id?: string;
     message: string;
     description?: string;
     post_id?: string;
@@ -13,11 +14,15 @@ export interface Todo {
     creator_id: string;
     assignee_id?: string;
     status: TodoStatus;
+    auto_complete?: boolean;
+    auto_completed?: boolean;
     create_at: number;
     update_at: number;
     completed_at?: number;
     completed_by?: string;
     can_delete: boolean;
+    subtask_count: number;
+    subtask_done_count: number;
 }
 
 export interface AssignedTodo extends Todo {
@@ -87,6 +92,7 @@ export interface AddFormState {
     open: boolean;
     prefillMessage: string;
     post_id: string;
+    parent_id: string;
 }
 
 export interface PluginState {
@@ -104,8 +110,15 @@ export interface CreateTodoInput {
     message: string;
     description?: string;
     assignee_id?: string;
+    parent_id?: string;
     post_id?: string;
     reply_to_thread?: boolean;
+}
+
+export interface UpdateTodoInput {
+    message?: string;
+    description?: string;
+    auto_complete?: boolean;
 }
 
 export interface Registry {
