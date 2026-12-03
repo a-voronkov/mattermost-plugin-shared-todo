@@ -412,6 +412,48 @@ func TestBatchTodosComeAfterStoredSiblings(t *testing.T) {
 	assert.Equal(t, []string{"parent", "first", "second", "third"}, order)
 }
 
+func TestTimeNeverGoesBackInAChannel(t *testing.T) {
+	f := newFixture(t)
+	f.svc.now = func() int64 { return f.clock } // the clock stands still
+	_, err := f.svc.Create(f.alice.Id, f.town.Id, CreateRequest{Message: "first"})
+	require.NoError(t, err)
+	resp, err := f.svc.Batch(f.alice.Id, f.town.Id, []Operation{
+		{Op: opCreate, Message: ptr("a")},
+		{Op: opCreate, Ref: "last", Message: ptr("b")},
+	})
+	require.NoError(t, err)
+	last := resp.Refs["last"]
+	created := f.stored(t, last).CreateAt
+	require.Greater(t, created, f.clock, "created after the stored todo, so a little ahead of the clock")
+
+	_, err = f.svc.Update(f.alice.Id, f.town.Id, last, UpdateRequest{Message: ptr("b2")})
+	require.NoError(t, err)
+	assert.GreaterOrEqual(t, f.stored(t, last).UpdateAt, created)
+	entries, err := f.svc.History(f.alice.Id, f.town.Id, last)
+	require.NoError(t, err)
+	assert.Equal(t, historyUpdated, entries[0].Action)
+	assert.Equal(t, historyCreated, entries[1].Action)
+}
+
+func TestNotificationsFitInAPost(t *testing.T) {
+	f := newFixture(t)
+	var ops []Operation
+	for i := 0; i < 6; i++ {
+		ops = append(ops, Operation{Op: opCreate, Message: ptr(strings.Repeat("x", MaxMessageLength)), AssigneeID: ptr(f.bob.Id)})
+	}
+	_, err := f.svc.Batch(f.alice.Id, f.town.Id, ops)
+	require.NoError(t, err)
+	dms := f.api.dmsTo(f.bob.Id)
+	require.Len(t, dms, 1)
+	assert.LessOrEqual(t, len([]rune(dms[0].Message)), maxPostRunes)
+	assert.Contains(t, dms[0].Message, "assigned you 6 todos")
+	assert.Contains(t, dms[0].Message, "more.")
+
+	long := strings.Repeat("y", maxPostRunes+10)
+	assert.Equal(t, maxPostRunes, len([]rune(fitPost(long))))
+	assert.Equal(t, "short", fitPost("short"))
+}
+
 func TestDeleteKeepsMovedSubtasksFromPruning(t *testing.T) {
 	f := newFixture(t)
 	f.cfg.MaxDoneTodosPerChannel = json.RawMessage(`1`)

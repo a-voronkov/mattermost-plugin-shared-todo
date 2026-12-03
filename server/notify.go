@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/mattermost/mattermost/server/public/model"
 )
@@ -77,17 +78,45 @@ func (n *Notifier) quote(locale string, todo *Todo, withReason bool) string {
 	return "> " + strings.Join(lines, "\n> ")
 }
 
+const (
+	// maxPostRunes is Mattermost's limit on the message of a post; a longer one is refused.
+	maxPostRunes = 16383
+	// maxQuotedRunes bounds the quoted todos of one notification, leaving room for its text.
+	// One todo always fits (message, blocked reason and link are far shorter).
+	maxQuotedRunes = 12000
+)
+
+// fitPost cuts text to the post size limit. Messages are built to stay under it; this is the
+// last guard, because a post over the limit is refused and the whole message is lost.
+func fitPost(text string) string {
+	if utf8.RuneCountInString(text) <= maxPostRunes {
+		return text
+	}
+	return string([]rune(text)[:maxPostRunes-1]) + "…"
+}
+
 // message fills the text of kind (a dm.* or thread.* key) about todos: the text for one todo,
-// or its ".many" variant listing them all.
+// or its ".many" variant listing them, as many as fit, and how many more there are.
 func (n *Notifier) message(locale, key, actor string, todos []*Todo, args ...string) string {
-	quotes := make([]string, len(todos))
-	for i, t := range todos {
-		quotes[i] = n.quote(locale, t, strings.HasSuffix(key, "."+noticeBlocked))
+	quotes := make([]string, 0, len(todos))
+	used := 0
+	for _, t := range todos {
+		q := n.quote(locale, t, strings.HasSuffix(key, "."+noticeBlocked))
+		size := utf8.RuneCountInString(q) + 2
+		if len(quotes) > 0 && used+size > maxQuotedRunes {
+			break
+		}
+		quotes = append(quotes, q)
+		used += size
+	}
+	text := strings.Join(quotes, "\n\n")
+	if more := len(todos) - len(quotes); more > 0 {
+		text += "\n\n" + tr(locale, "list.more", "count", strconv.Itoa(more))
 	}
 	if len(todos) > 1 {
 		key += ".many"
 	}
-	args = append([]string{"actor", actor, "todo", strings.Join(quotes, "\n\n"), "count", strconv.Itoa(len(todos))}, args...)
+	args = append([]string{"actor", actor, "todo", text, "count", strconv.Itoa(len(todos))}, args...)
 	return tr(locale, key, args...)
 }
 
@@ -163,7 +192,7 @@ func (n *Notifier) DM(userID, message string) {
 		n.api.LogError("Failed to get the bot's direct channel", "user_id", userID, "err", appErr.Error())
 		return
 	}
-	if _, appErr = n.api.CreatePost(&model.Post{UserId: botID, ChannelId: channel.Id, Message: message}); appErr != nil {
+	if _, appErr = n.api.CreatePost(&model.Post{UserId: botID, ChannelId: channel.Id, Message: fitPost(message)}); appErr != nil {
 		n.api.LogError("Failed to send a direct message", "user_id", userID, "err", appErr.Error())
 	}
 }
@@ -194,7 +223,7 @@ func (n *Notifier) threadReply(key, actorID, channelID, rootID string, todos []*
 	// The template writes "@{actor}"; the zero-width space keeps the actor from being mentioned
 	// about their own action.
 	message := n.message(locale, key, zeroWidthSpace+n.username(actorID), todos)
-	if _, appErr := n.api.CreatePost(&model.Post{UserId: botID, ChannelId: channelID, RootId: rootID, Message: message}); appErr != nil {
+	if _, appErr := n.api.CreatePost(&model.Post{UserId: botID, ChannelId: channelID, RootId: rootID, Message: fitPost(message)}); appErr != nil {
 		n.api.LogError("Failed to reply in a todo's thread", "root_id", rootID, "err", appErr.Error())
 	}
 }

@@ -78,7 +78,8 @@ func (c *commandRunner) reply(text string) {
 	c.api.SendEphemeralPost(c.args.UserId, &model.Post{
 		UserId:    c.botID,
 		ChannelId: c.args.ChannelId,
-		Message:   text,
+		// Two lists of up to 50 lines each can pass the post size limit.
+		Message: fitPost(text),
 	})
 }
 

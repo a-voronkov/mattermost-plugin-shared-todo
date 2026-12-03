@@ -94,6 +94,7 @@ export function TodoItem({
     const statusListRef = useRef<HTMLDivElement>(null);
     const statusWrapperRef = useRef<HTMLDivElement>(null);
     const restoreStatusFocusRef = useRef(false);
+    const statusBaseline = useRef<Todo>(todo);
     const currentStatusDetails = statusDetails[todo.status] ?? statusDetails.open;
 
     useEffect(() => {
@@ -259,27 +260,32 @@ export function TodoItem({
         setPickerMode('');
         setActiveStatusIndex(Math.max(0, statuses.indexOf(todo.status)));
         setBlockedPrompt(false);
+        // The choice is made against the todo as it was when the menu opened: a change that
+        // arrives meanwhile must come back as a conflict, not be overwritten (as in the edit form).
+        statusBaseline.current = todo;
         setStatusMenuOpen((open) => !open);
     };
     const chooseStatus = (status: TodoStatus) => {
+        const seen = statusBaseline.current;
         if (status === 'blocked') {
-            setBlockedReason(todo.blocked_reason ?? '');
+            setBlockedReason(seen.blocked_reason ?? '');
             setBlockedPrompt(true);
             return;
         }
-        if (status === todo.status) {
+        if (status === seen.status) {
             closeStatusMenu();
             return;
         }
-        void run(() => onSetStatus(todo, status));
+        void run(() => onSetStatus(seen, status));
     };
     const confirmBlocked = () => {
+        const seen = statusBaseline.current;
         const reason = blockedReason.trim();
-        if (todo.status === 'blocked' && reason === (todo.blocked_reason ?? '').trim()) {
+        if (seen.status === 'blocked' && reason === (seen.blocked_reason ?? '').trim()) {
             closeStatusMenu();
             return;
         }
-        void run(() => onSetStatus(todo, 'blocked', reason));
+        void run(() => onSetStatus(seen, 'blocked', reason));
     };
     const statusKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
         if (event.key === 'Escape') {

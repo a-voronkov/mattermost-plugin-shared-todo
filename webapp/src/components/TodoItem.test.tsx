@@ -287,6 +287,20 @@ describe('TodoItem', () => {
         expect(screen.queryByRole('button', {name: 'Save'})).toBeNull();
     });
 
+    it('sets the status against the revision seen when the menu opened', () => {
+        const onSetStatus = jest.fn();
+        const {rerender} = render(<TodoItem todo={openTodo} canWrite={true} siteURL='' locale='en' users={users} t={getTranslator('en')} {...handlers} onSetStatus={onSetStatus}/>);
+        fireEvent.click(screen.getByRole('button', {name: 'Planned'}));
+        fireEvent.click(screen.getByRole('option', {name: /Blocked/}));
+        fireEvent.change(screen.getByRole('textbox', {name: 'Reason'}), {target: {value: 'Waiting for review'}});
+
+        // Somebody else changes the todo while the prompt is open.
+        rerender(<TodoItem todo={{...openTodo, description: 'Changed elsewhere', revision: 4}} canWrite={true} siteURL='' locale='en' users={users} t={getTranslator('en')} {...handlers} onSetStatus={onSetStatus}/>);
+        fireEvent.click(screen.getByRole('button', {name: 'Confirm'}));
+
+        expect(onSetStatus).toHaveBeenCalledWith(expect.objectContaining({id: openTodo.id, revision: 3}), 'blocked', 'Waiting for review');
+    });
+
     it('reports a revision conflict on a status change and closes the menu', async () => {
         const onSetStatus = jest.fn().mockRejectedValue(new ApiError('Revision mismatch', 409, 'revision_mismatch', {...openTodo, revision: 4}));
         const onError = jest.fn();

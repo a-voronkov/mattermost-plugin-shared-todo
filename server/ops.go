@@ -378,7 +378,13 @@ func (s *Service) apply(actorID string, channel *model.Channel, ops []*preparedO
 
 	ch := &change{}
 	_, err := s.store.UpdateChannelTodos(channel.Id, func(list *ChannelTodos) error {
+		// Time never goes back within a channel: a batch may have created todos a few
+		// milliseconds ahead of the clock (see nextCreateAt), and a change after it must not
+		// get an earlier time, or history would list it before the creation.
 		now := s.now()
+		for _, t := range list.Todos {
+			now = max(now, t.CreateAt, t.UpdateAt)
+		}
 		*ch = change{
 			channelID:    channel.Id,
 			list:         list,

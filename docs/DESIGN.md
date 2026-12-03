@@ -273,7 +273,8 @@ One event per request, however many todos it changed.
 
 One request sends each recipient **at most one message per kind**: a batch that assigns
 someone five todos sends one "assigned you 5 todos" DM listing them, and a thread gets one
-reply per kind.
+reply per kind. A message lists as many todos as fit well within Mattermost's post size
+limit and says how many more there are; every bot post is cut to the limit as a last guard.
 
 - Assigning a todo to someone other than yourself (on create or reassign) sends the
   assignee a DM: who assigned it, the message, a link to the channel and, if any, the
