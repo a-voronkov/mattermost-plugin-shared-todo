@@ -666,7 +666,9 @@ func TestIdempotency(t *testing.T) {
 	assert.Empty(t, rec.Header().Get(idempotencyReplayed))
 
 	// A conflict is not recorded: the retry runs again.
-	conflictBody := `{"operations":[{"op":"create","message":"dup","external_ref":"x"},{"op":"create","message":"dup","external_ref":"x"}]}`
+	_, err := f.svc.Create(f.alice.Id, f.town.Id, CreateRequest{Message: "taken", ExternalRef: "x"})
+	require.NoError(t, err)
+	conflictBody := `{"operations":[{"op":"create","message":"dup","external_ref":"x"}]}`
 	assert.Equal(t, http.StatusConflict, do("k2", conflictBody).Code)
 	assert.Equal(t, http.StatusConflict, do("k2", conflictBody).Code)
 	assert.Empty(t, do("k2", conflictBody).Header().Get(idempotencyReplayed))

@@ -97,15 +97,15 @@ describe('TodoItem', () => {
             </div>,
         );
 
-        const statusButtons = screen.getAllByRole('button', {name: 'Planned'});
-        fireEvent.click(statusButtons[0]);
-        fireEvent.mouseDown(statusButtons[1]);
+        const [first, second] = screen.getAllByRole('button', {name: 'Planned'}) as [HTMLElement, HTMLElement];
+        fireEvent.click(first);
+        fireEvent.mouseDown(second);
         expect(screen.queryByRole('listbox', {name: 'Status'})).toBeNull();
 
-        fireEvent.click(statusButtons[0]);
+        fireEvent.click(first);
         fireEvent.click(screen.getByRole('option', {name: /Blocked/}));
         expect(screen.getByRole('dialog', {name: 'Blocked'})).not.toBeNull();
-        fireEvent.mouseDown(statusButtons[1]);
+        fireEvent.mouseDown(second);
         expect(screen.queryByRole('dialog', {name: 'Blocked'})).toBeNull();
     });
 
