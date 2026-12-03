@@ -19,27 +19,37 @@ app are rewritten for that model; the parts that follow the original are credite
 | | mattermost-plugin-todo | Shared Todo |
 | --- | --- | --- |
 | Whose list | Each user's own | Each channel's, DM's and GM's, the same for everyone in it |
-| Giving work to someone | Send a todo; they accept or decline | Assign to one channel member, or to nobody; reassign any time |
+| Giving work to someone | Send a todo; they accept or decline | Assign to one channel member — a person or a bot — or to nobody; reassign any time |
+| Statuses | Open or done | Planned, in progress, blocked (with a reason), done, cancelled |
 | Completed todos | Disappear | Kept and shown on request, can be reopened |
 | Structure | Flat | Subtask trees, up to 10 levels, optional automatic completion |
+| Automation | — | REST API for agents: atomic batches, idempotent retries, revisions, history |
 | Mattermost versions | One build | A bundle for 12+ (React 19) and one for 11.x (React 18) |
 
 ## What it does
 
 - **One list per conversation.** Everybody who can read a channel sees the same list and
   the same statuses; the sidebar follows you as you switch channels.
-- **Assignees.** A todo can be assigned to one active member of the channel, or to nobody.
-  The bot tells people when a todo is assigned to them or taken off them.
-- **Completed todos are kept.** Turn on **Show completed** to see who completed what and
-  when, and to reopen a todo. Old ones are pruned past a configurable number.
+- **Assignees.** A todo can be assigned to one active member of the channel — a person or a
+  bot — or to nobody. The bot tells people when a todo is assigned to them or taken off them.
+- **Statuses.** Each todo is planned, in progress, blocked (with a reason), done or
+  cancelled; pick it from the status chip.
+- **Closed todos are kept.** Turn on **Show closed** to see who completed or cancelled what
+  and when, and to reopen a todo. Old ones are pruned past a configurable number.
 - **Subtasks.** Add a subtask, make an existing todo a subtask of another, or move it back
-  to the top level. A parent shows its progress (done/total). While editing a todo that has
-  subtasks you can tick **Close when all subtasks are done**: the parent then completes by
-  itself when its last subtask is done, and reopens if one of them is reopened.
-- **Assigned to me** collects your open todos from all channels; once a day the bot can
+  to the top level. A parent shows its progress (done/total; cancelled subtasks do not
+  count). While editing a todo that has subtasks you can tick **Close when all subtasks
+  are done**: the parent then completes by itself when its last subtask is done, and
+  reopens if one of them is reopened.
+- **Assigned to me** collects your active todos from all channels; once a day the bot can
   send you a summary of them.
 - **Todos from posts.** "Add todo" in a post's menu fills the todo from the post; the bot can
-  reply in that thread when the todo is created, completed, reopened or deleted.
+  reply in that thread when the todo is created, completed, cancelled, reopened or deleted.
+- **For agents.** A bot with its own token can be given work and report on it through the
+  REST API: create a whole tree in one atomic batch, retry safely with `Idempotency-Key`,
+  find its tree again by `external_ref`, never overwrite a person's change
+  (`expected_revision`), and read each todo's history. See the
+  [API reference](docs/DESIGN.md#rest-api).
 - **`/todo` command** in any channel, and the interface in English and Russian.
 
 ## Which bundle to install
@@ -66,23 +76,23 @@ that plugin first. Todos of the original plugin are personal and are not migrate
 - Slash command in any channel:
 
   ```text
-  /todo                          open todos of this channel
-  /todo list all                 open and completed todos
+  /todo                          active todos of this channel
+  /todo list all                 active and closed todos
   /todo add [@user] <message>    add a todo, optionally assigned
   /todo mine                     your open todos in all channels
   /todo settings summary on|off  daily summary of your todos
   ```
 
-Who can do what: any member who can post in the channel can add, edit, assign,
-complete and reopen todos. A todo can be deleted by its creator, by channel and
+Who can do what: any member who can post in the channel — bots included — can add,
+edit, assign and change the status of todos. A todo can be deleted by its creator, by channel and
 system admins, and by any member of a direct or group message.
 
 ## Settings
 
 - **Notify assignees**: the bot messages people when a todo is assigned to them or
   taken off them. On by default.
-- **Completed todos kept per channel**: older completed todos beyond this number
-  are deleted. 500 by default.
+- **Completed todos kept per channel**: older closed (done or cancelled) todos beyond
+  this number are deleted. 500 by default.
 
 ## Development
 

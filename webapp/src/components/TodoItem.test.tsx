@@ -1,6 +1,7 @@
 import React from 'react';
-import {fireEvent, render, screen} from '@testing-library/react';
+import {fireEvent, render, screen, waitFor} from '@testing-library/react';
 
+import {ApiError} from '../client';
 import {getTranslator} from '../i18n';
 import type {Todo, UserProfile} from '../types';
 import {TodoItem} from './TodoItem';
@@ -17,6 +18,7 @@ const openTodo: Todo = {
     description: 'Check the notes',
     creator_id: 'creator',
     status: 'open',
+    revision: 3,
     create_at: Date.UTC(2024, 0, 2),
     update_at: Date.UTC(2024, 0, 2),
     can_delete: false,
@@ -25,7 +27,7 @@ const openTodo: Todo = {
 };
 
 const handlers = {
-    onToggle: jest.fn(),
+    onSetStatus: jest.fn(),
     onEdit: jest.fn(),
     onAssign: jest.fn(),
     onDelete: jest.fn(),
@@ -35,21 +37,66 @@ const handlers = {
 };
 
 describe('TodoItem', () => {
+    beforeEach(() => {
+        jest.clearAllMocks();
+    });
+
     it('renders an open todo and hides delete without can_delete', () => {
         render(<TodoItem todo={openTodo} canWrite={true} siteURL='' locale='en' users={users} t={getTranslator('en')} {...handlers}/>);
         expect(screen.getByText('Ship the release')).not.toBeNull();
         expect(screen.getByText('Check the notes')).not.toBeNull();
         fireEvent.click(screen.getByRole('button', {name: 'Todo actions'}));
         expect(screen.queryByText('Delete')).toBeNull();
-        expect(screen.getByRole('checkbox', {name: 'Complete todo'})).not.toBeNull();
+        expect(screen.getByRole('button', {name: 'Planned'})).not.toBeNull();
     });
 
-    it('renders completion metadata and a reopen checkbox for a done todo', () => {
+    it('renders completion metadata and closed styling for a done todo', () => {
         const done = {...openTodo, status: 'done' as const, completed_at: Date.UTC(2024, 0, 3), completed_by: 'finisher'};
         const {container} = render(<TodoItem todo={done} canWrite={true} siteURL='' locale='en' users={users} t={getTranslator('en')} {...handlers}/>);
         expect(screen.getByText(/Completed by @maria/)).not.toBeNull();
-        expect(screen.getByRole('checkbox', {name: 'Reopen todo'})).not.toBeNull();
+        expect(screen.getByRole('button', {name: 'Done'})).not.toBeNull();
         expect(container.querySelector('.shared-todo-item--done')).not.toBeNull();
+    });
+
+    it('opens the status list and supports keyboard selection', () => {
+        const onSetStatus = jest.fn();
+        render(<TodoItem todo={openTodo} canWrite={true} siteURL='' locale='en' users={users} t={getTranslator('en')} {...handlers} onSetStatus={onSetStatus}/>);
+
+        const statusButton = screen.getByRole('button', {name: 'Planned'});
+        fireEvent.keyDown(statusButton, {key: 'Enter'});
+        let listbox = screen.getByRole('listbox', {name: 'Status'});
+        expect(screen.getAllByRole('option')).toHaveLength(5);
+        fireEvent.keyDown(listbox, {key: 'Escape'});
+        expect(screen.queryByRole('listbox', {name: 'Status'})).toBeNull();
+
+        fireEvent.keyDown(statusButton, {key: ' '});
+        listbox = screen.getByRole('listbox', {name: 'Status'});
+        fireEvent.keyDown(listbox, {key: 'ArrowDown'});
+        fireEvent.keyDown(listbox, {key: 'Enter'});
+
+        expect(onSetStatus).toHaveBeenCalledWith(openTodo, 'in_progress');
+    });
+
+    it('requires a reason before setting blocked', () => {
+        const onSetStatus = jest.fn();
+        render(<TodoItem todo={openTodo} canWrite={true} siteURL='' locale='en' users={users} t={getTranslator('en')} {...handlers} onSetStatus={onSetStatus}/>);
+
+        fireEvent.click(screen.getByRole('button', {name: 'Planned'}));
+        fireEvent.click(screen.getByRole('option', {name: /Blocked/}));
+        const confirm = screen.getByRole('button', {name: 'Confirm'});
+        expect((confirm as HTMLButtonElement).disabled).toBe(true);
+        fireEvent.change(screen.getByRole('textbox', {name: 'Reason'}), {target: {value: 'Waiting for review'}});
+        expect((confirm as HTMLButtonElement).disabled).toBe(false);
+        fireEvent.click(confirm);
+
+        expect(onSetStatus).toHaveBeenCalledWith(openTodo, 'blocked', 'Waiting for review');
+    });
+
+    it('does not open the status menu for read-only users', () => {
+        render(<TodoItem todo={openTodo} canWrite={false} siteURL='' locale='en' users={users} t={getTranslator('en')} {...handlers}/>);
+        expect(screen.queryByRole('button', {name: 'Planned'})).toBeNull();
+        expect(screen.getByText('Planned')).not.toBeNull();
+        expect(screen.queryByRole('listbox', {name: 'Status'})).toBeNull();
     });
 
     it('shows auto-complete in edit mode only for todos with subtasks', () => {
@@ -77,7 +124,7 @@ describe('TodoItem', () => {
         fireEvent.click(screen.getByRole('menuitem', {name: 'Edit'}));
         fireEvent.change(screen.getByRole('textbox', {name: 'Description'}), {target: {value: 'New notes'}});
         fireEvent.click(screen.getByRole('button', {name: 'Save'}));
-        expect(onEdit).toHaveBeenCalledWith(openTodo, {description: 'New notes'});
+        expect(onEdit).toHaveBeenCalledWith(openTodo, {description: 'New notes', expected_revision: 3});
     });
 
     it('sends auto_complete only for a todo with subtasks', () => {
@@ -88,6 +135,64 @@ describe('TodoItem', () => {
         fireEvent.click(screen.getByRole('menuitem', {name: 'Edit'}));
         fireEvent.click(screen.getByRole('checkbox', {name: 'Close when all subtasks are done'}));
         fireEvent.click(screen.getByRole('button', {name: 'Save'}));
-        expect(onEdit).toHaveBeenCalledWith(parent, {auto_complete: true});
+        expect(onEdit).toHaveBeenCalledWith(parent, {auto_complete: true, expected_revision: 3});
+    });
+
+    it('keeps the edit-start revision when the todo changes while editing', () => {
+        const onEdit = jest.fn();
+        const {rerender} = render(<TodoItem todo={openTodo} canWrite={true} siteURL='' locale='en' users={users} t={getTranslator('en')} {...handlers} onEdit={onEdit}/>);
+        fireEvent.click(screen.getByRole('button', {name: 'Todo actions'}));
+        fireEvent.click(screen.getByRole('menuitem', {name: 'Edit'}));
+        fireEvent.change(screen.getByRole('textbox', {name: 'Description'}), {target: {value: 'My edit'}});
+
+        const changedMeanwhile = {...openTodo, description: 'Server edit', revision: 4};
+        rerender(<TodoItem todo={changedMeanwhile} canWrite={true} siteURL='' locale='en' users={users} t={getTranslator('en')} {...handlers} onEdit={onEdit}/>);
+        fireEvent.click(screen.getByRole('button', {name: 'Save'}));
+
+        expect(onEdit).toHaveBeenCalledWith(changedMeanwhile, {description: 'My edit', expected_revision: 3});
+    });
+
+    it('edits and renders a result', () => {
+        const onEdit = jest.fn();
+        const withResult = {...openTodo, result: '[Release](https://example.test/release)'};
+        render(<TodoItem todo={withResult} canWrite={true} siteURL='' locale='en' users={users} t={getTranslator('en')} {...handlers} onEdit={onEdit}/>);
+        expect(screen.getByText(/Release/)).not.toBeNull();
+
+        fireEvent.click(screen.getByRole('button', {name: 'Todo actions'}));
+        fireEvent.click(screen.getByRole('menuitem', {name: 'Edit'}));
+        fireEvent.change(screen.getByRole('textbox', {name: 'Result'}), {target: {value: 'Published'}});
+        fireEvent.click(screen.getByRole('button', {name: 'Save'}));
+
+        expect(onEdit).toHaveBeenCalledWith(withResult, {result: 'Published', expected_revision: 3});
+    });
+
+    it('renders the reason for a blocked todo', () => {
+        const blocked = {...openTodo, status: 'blocked' as const, blocked_reason: 'Waiting for approval'};
+        render(<TodoItem todo={blocked} canWrite={true} siteURL='' locale='en' users={users} t={getTranslator('en')} {...handlers}/>);
+        expect(screen.getByText(/Waiting for approval/)).not.toBeNull();
+    });
+
+    it('leaves edit mode and reports a revision conflict', async () => {
+        const onEdit = jest.fn().mockRejectedValue(new ApiError('Revision mismatch', 409, 'revision_mismatch', {...openTodo, revision: 4}));
+        const onError = jest.fn();
+        render(<TodoItem todo={openTodo} canWrite={true} siteURL='' locale='en' users={users} t={getTranslator('en')} {...handlers} onEdit={onEdit} onError={onError}/>);
+        fireEvent.click(screen.getByRole('button', {name: 'Todo actions'}));
+        fireEvent.click(screen.getByRole('menuitem', {name: 'Edit'}));
+        fireEvent.change(screen.getByRole('textbox', {name: 'Description'}), {target: {value: 'New notes'}});
+        fireEvent.click(screen.getByRole('button', {name: 'Save'}));
+
+        await waitFor(() => expect(onError).toHaveBeenCalledWith('This todo was changed meanwhile; showing the current version'));
+        expect(screen.queryByRole('button', {name: 'Save'})).toBeNull();
+    });
+
+    it('reports a revision conflict on a status change and closes the menu', async () => {
+        const onSetStatus = jest.fn().mockRejectedValue(new ApiError('Revision mismatch', 409, 'revision_mismatch', {...openTodo, revision: 4}));
+        const onError = jest.fn();
+        render(<TodoItem todo={openTodo} canWrite={true} siteURL='' locale='en' users={users} t={getTranslator('en')} {...handlers} onSetStatus={onSetStatus} onError={onError}/>);
+        fireEvent.click(screen.getByRole('button', {name: 'Planned'}));
+        fireEvent.click(screen.getByRole('option', {name: 'Done'}));
+
+        await waitFor(() => expect(onError).toHaveBeenCalledWith('This todo was changed meanwhile; showing the current version'));
+        expect(screen.queryByRole('listbox', {name: 'Status'})).toBeNull();
     });
 });

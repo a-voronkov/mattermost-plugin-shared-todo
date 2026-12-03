@@ -1,12 +1,12 @@
 {
     "id": "com.github.a-voronkov.shared-todo",
     "name": "Shared Todo",
-    "description": "Shared todo lists for every channel and direct message, with assignees and completed history.",
+    "description": "Shared todo lists for every channel and direct message, with assignees (people or bots), statuses, subtask trees and a REST API for agents.",
     "homepage_url": "https://github.com/a-voronkov/mattermost-plugin-shared-todo",
     "support_url": "https://github.com/a-voronkov/mattermost-plugin-shared-todo/issues",
     "release_notes_url": "https://github.com/a-voronkov/mattermost-plugin-shared-todo/releases",
     "icon_path": "assets/icon.svg",
-    "version": "0.1.0",
+    "version": "0.2.0",
     "min_server_version": "12.0.0",
     "server": {
         "executables": {
@@ -35,7 +35,7 @@
                 "key": "MaxDoneTodosPerChannel",
                 "display_name": "Completed todos kept per channel:",
                 "type": "number",
-                "help_text": "How many completed todos each channel keeps. The oldest completed todos beyond this number are deleted.",
+                "help_text": "How many closed (done or cancelled) todos each channel keeps. The oldest closed todos beyond this number are deleted.",
                 "default": 500
             }
         ]

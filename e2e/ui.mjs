@@ -70,6 +70,9 @@ try {
     await page.getByRole('tab', {name: 'Assigned to me'}).first().waitFor({timeout: 10_000});
     // The tree: the parent shows its subtask progress.
     await page.getByText('1/2').first().waitFor({timeout: 10_000});
+    // Statuses: every todo has a status chip that opens the status menu.
+    await page.locator('.shared-todo-status').first().click({timeout: 10_000});
+    await page.getByRole('listbox', {name: 'Status'}).first().waitFor({timeout: 10_000});
     ok = pluginErrors.length === 0;
 } catch (error) {
     console.error(`web app check: ${error.message}`);

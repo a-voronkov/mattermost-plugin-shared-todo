@@ -55,7 +55,7 @@ export async function loadAssigned(dispatch: Dispatch<PluginAction>, client: Api
 const isShown = (view: {loaded: boolean; loading: boolean} | undefined): boolean => Boolean(view && (view.loaded || view.loading));
 
 // The refresh helpers read the store when called, never a snapshot taken before an await, so
-// a preference changed meanwhile (e.g. Show completed) is the one used.
+// a preference changed meanwhile (e.g. Show closed) is the one used.
 export function refreshChannelIfShown(dispatch: Dispatch<PluginAction>, client: ApiClient, root: RootState, channelId: string): Promise<void> {
     const plugin = selectPluginState(root);
     return isShown(plugin.channels[channelId]) ? loadChannel(dispatch, client, channelId, plugin.showCompleted) : Promise.resolve();
