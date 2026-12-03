@@ -291,7 +291,7 @@ func (s *Service) update(channelID, todoID string, fn func(list *ChannelTodos, t
 		return nil, err
 	}
 	if todoID != "" {
-		ch.primary, _ = list.Find(todoID)
+		ch.primary, _ = ch.list.Find(todoID)
 	}
 	return ch, nil
 }
