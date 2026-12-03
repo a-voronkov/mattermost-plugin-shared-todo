@@ -77,6 +77,10 @@ try {
     await chip.waitFor({timeout: 10_000});
     await chip.evaluate((element) => element.click());
     await page.getByRole('listbox', {name: 'Status'}).first().waitFor({timeout: 10_000});
+    await page.keyboard.press('Escape');
+    const completedTab = page.getByRole('tab', {name: /Completed/}).first();
+    await completedTab.evaluate((element) => element.click());
+    await page.getByRole('tab', {name: /Completed/, selected: true}).first().waitFor({timeout: 10_000});
     ok = pluginErrors.length === 0;
 } catch (error) {
     console.error(`web app check: ${error.message}`);

@@ -1,5 +1,5 @@
 import {pluginId} from './manifest';
-import type {AssignedResponse, CreateTodoInput, Member, Todo, TodoListResponse, TodoStatus, UpdateTodoInput, UserProfile} from './types';
+import type {AssignedResponse, Comment, CommentListResponse, CreateTodoInput, Member, Todo, TodoListResponse, TodoStatus, TodoViewStatus, UpdateTodoInput, UserProfile} from './types';
 
 function sitePath(siteURL: string): string {
     if (!siteURL) {
@@ -86,6 +86,10 @@ export class ApiClient {
         return this.request(`/channels/${encodeURIComponent(channelId)}/todos?include_done=${includeDone}`);
     }
 
+    getTodoPage(channelId: string, status: TodoViewStatus, limit: number): Promise<TodoListResponse> {
+        return this.request(`/channels/${encodeURIComponent(channelId)}/todos?status=${status}&limit=${limit}&offset=0`);
+    }
+
     createTodo(channelId: string, input: CreateTodoInput): Promise<Todo> {
         return this.request(`/channels/${encodeURIComponent(channelId)}/todos`, {method: 'POST', body: JSON.stringify(input)});
     }
@@ -125,9 +129,22 @@ export class ApiClient {
         return this.request(`/channels/${encodeURIComponent(channelId)}/members?term=${encodeURIComponent(term)}`);
     }
 
-    getAssigned(reminder: boolean): Promise<AssignedResponse> {
+    getAssigned(reminder: boolean, limit?: number): Promise<AssignedResponse> {
         const headers = reminder ? {'X-Timezone-Offset': String(new Date().getTimezoneOffset())} : undefined;
-        return this.request(`/assigned?reminder=${reminder}`, {headers});
+        const page = limit === undefined ? '' : `&limit=${limit}&offset=0`;
+        return this.request(`/assigned?reminder=${reminder}${page}`, {headers});
+    }
+
+    getComments(channelId: string, todoId: string, limit: number): Promise<CommentListResponse> {
+        return this.request(`/channels/${encodeURIComponent(channelId)}/todos/${encodeURIComponent(todoId)}/comments?limit=${limit}&offset=0`);
+    }
+
+    addComment(channelId: string, todoId: string, message: string): Promise<Comment> {
+        return this.request(`/channels/${encodeURIComponent(channelId)}/todos/${encodeURIComponent(todoId)}/comments`, {method: 'POST', body: JSON.stringify({message})});
+    }
+
+    deleteComment(channelId: string, todoId: string, commentId: string): Promise<void> {
+        return this.request(`/channels/${encodeURIComponent(channelId)}/todos/${encodeURIComponent(todoId)}/comments/${encodeURIComponent(commentId)}`, {method: 'DELETE'});
     }
 
     getUsersByIds(ids: string[]): Promise<UserProfile[]> {

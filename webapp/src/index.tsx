@@ -9,6 +9,7 @@ import {getTranslator} from './i18n';
 import {pluginId} from './manifest';
 import reducer from './reducer';
 import {siteURLPath} from './selectors';
+import {PAGE_SIZE} from './types';
 import type {PluginStore, Registry, RootState} from './types';
 
 import './styles.scss';
@@ -85,7 +86,7 @@ export default class SharedTodoPlugin {
             refreshAssigned();
         });
 
-        void loadAssigned(dispatch, clientFor(state), true);
+        void loadAssigned(dispatch, clientFor(state), true, PAGE_SIZE);
     }
 }
 

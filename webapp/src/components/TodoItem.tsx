@@ -1,11 +1,12 @@
-import React, {useEffect, useMemo, useRef, useState} from 'react';
+import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 
 import {ApiClient, ApiError} from '../client';
 import type {TranslationKey, Translator} from '../i18n';
 import {displayName} from '../selectors';
 import {isClosed, statuses} from '../status';
 import {canBeSubtaskOf} from '../tree';
-import type {Todo, TodoStatus, UpdateTodoInput, UserProfile} from '../types';
+import {PAGE_SIZE} from '../types';
+import type {Comment, Todo, TodoStatus, UpdateTodoInput, UserProfile} from '../types';
 import {AssigneePicker} from './AssigneePicker';
 import {AutoTextarea} from './AutoTextarea';
 import {Markdown} from './Markdown';
@@ -32,6 +33,8 @@ interface Props {
     onDelete: (todo: Todo) => Promise<void> | void;
     onAddSubtask?: (todo: Todo) => void;
     onSetParent?: (todo: Todo, parentId: string) => Promise<void> | void;
+    onCommentsChanged?: (todo: Todo) => Promise<void> | void;
+    onNeedUsers?: (ids: string[]) => void;
     onError: (message: string) => void;
 }
 
@@ -69,6 +72,8 @@ export function TodoItem({
     onDelete,
     onAddSubtask,
     onSetParent,
+    onCommentsChanged,
+    onNeedUsers,
     onError,
 }: Props): React.ReactElement {
     const [menuOpen, setMenuOpen] = useState(false);
@@ -86,6 +91,14 @@ export function TodoItem({
     const [autoComplete, setAutoComplete] = useState(Boolean(todo.auto_complete));
     const [editBaseline, setEditBaseline] = useState({message: todo.message, description: todo.description ?? '', result: todo.result ?? '', autoComplete: Boolean(todo.auto_complete), revision: todo.revision});
     const [busy, setBusy] = useState(false);
+    const [commentsOpen, setCommentsOpen] = useState(false);
+    const [comments, setComments] = useState<Comment[]>([]);
+    const [commentsTotal, setCommentsTotal] = useState(0);
+    const [commentsLimit, setCommentsLimit] = useState(PAGE_SIZE);
+    const [commentsLoading, setCommentsLoading] = useState(false);
+    const [commentText, setCommentText] = useState('');
+    const [commentBusy, setCommentBusy] = useState(false);
+    const [confirmingCommentId, setConfirmingCommentId] = useState('');
     const client = useMemo(() => new ApiClient(siteURL), [siteURL]);
     const closed = isClosed(todo);
     const cancelled = todo.status === 'cancelled';
@@ -96,6 +109,16 @@ export function TodoItem({
     const restoreStatusFocusRef = useRef(false);
     const statusBaseline = useRef<Todo>(todo);
     const currentStatusDetails = statusDetails[todo.status] ?? statusDetails.open;
+    const commentTextareaRef = useRef<HTMLTextAreaElement>(null);
+    const commentInFlight = useRef(false);
+    const commentsRequest = useRef(0);
+    const commentsLimitRef = useRef(commentsLimit);
+    commentsLimitRef.current = commentsLimit;
+    // The parent passes new callbacks and a new users map on every render. Loading comments
+    // reads the latest ones through this ref, so that it does not depend on them: if it did,
+    // the effect that loads open comments would run again after every render, in a loop.
+    const latest = useRef({users, onError, onNeedUsers});
+    latest.current = {users, onError, onNeedUsers};
 
     useEffect(() => {
         if (!editing) {
@@ -128,6 +151,110 @@ export function TodoItem({
         return user?.username ? `@${user.username}` : displayName(user, t('someone'));
     };
     const formatDate = (timestamp: number | undefined) => timestamp ? new Date(timestamp).toLocaleString(locale) : '';
+    const loadComments = useCallback(async (limit: number) => {
+        const request = ++commentsRequest.current;
+        setCommentsLoading(true);
+        try {
+            const response = await client.getComments(todo.channel_id, todo.id, limit);
+            if (request !== commentsRequest.current) {
+                return;
+            }
+            setComments(response.comments);
+            setCommentsTotal(response.total);
+            const {users: known, onNeedUsers: needUsers} = latest.current;
+            const missingIds = response.comments.flatMap((comment) => [comment.user_id, comment.created_via ?? '']).filter((id) => id && !known[id]);
+            needUsers?.(missingIds);
+        } catch (error) {
+            if (request === commentsRequest.current) {
+                latest.current.onError(errorMessage(error));
+            }
+        } finally {
+            if (request === commentsRequest.current) {
+                setCommentsLoading(false);
+            }
+        }
+    }, [client, todo.channel_id, todo.id]);
+
+    // Open comments load, and load again when the count changes (somebody commented: the list
+    // was refreshed by the WebSocket event).
+    useEffect(() => {
+        if (commentsOpen) {
+            void loadComments(commentsLimitRef.current);
+        } else {
+            commentsRequest.current++;
+        }
+    }, [commentsOpen, loadComments, todo.comment_count]);
+
+    const openCommentForm = () => {
+        setCommentsOpen(true);
+        setMenuOpen(false);
+        window.setTimeout(() => commentTextareaRef.current?.focus(), 0);
+    };
+    const toggleComments = () => setCommentsOpen((open) => !open);
+    const showEarlierComments = () => {
+        const nextLimit = commentsLimitRef.current + PAGE_SIZE;
+        setCommentsLimit(nextLimit);
+        void loadComments(nextLimit);
+    };
+    const submitComment = async () => {
+        const text = commentText.trim();
+        if (!text || commentInFlight.current) {
+            return;
+        }
+        commentInFlight.current = true;
+        setCommentBusy(true);
+        try {
+            await client.addComment(todo.channel_id, todo.id, text);
+            setCommentText('');
+            const nextLimit = commentsLimitRef.current + 1;
+            setCommentsLimit(nextLimit);
+            await loadComments(nextLimit);
+            await onCommentsChanged?.(todo);
+        } catch (error) {
+            onError(errorMessage(error));
+        } finally {
+            commentInFlight.current = false;
+            setCommentBusy(false);
+        }
+    };
+    const deleteComment = async (commentId: string) => {
+        if (commentInFlight.current) {
+            return;
+        }
+        commentInFlight.current = true;
+        setCommentBusy(true);
+        try {
+            await client.deleteComment(todo.channel_id, todo.id, commentId);
+            setConfirmingCommentId('');
+            await loadComments(commentsLimitRef.current);
+            await onCommentsChanged?.(todo);
+        } catch (error) {
+            onError(errorMessage(error));
+        } finally {
+            commentInFlight.current = false;
+            setCommentBusy(false);
+        }
+    };
+    const commentKeyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
+        if (event.key === 'Escape') {
+            event.preventDefault();
+            setCommentText('');
+            event.currentTarget.blur();
+        } else if (event.key === 'Enter' && !event.shiftKey) {
+            event.preventDefault();
+            void submitComment();
+        }
+    };
+    const bodyClick = (event: React.MouseEvent<HTMLDivElement>) => {
+        if (editing || window.getSelection()?.toString()) {
+            return;
+        }
+        const target = event.target as Element;
+        if (target.closest('a, button, input, textarea, select, label, [role="menu"], [role="listbox"], [role="dialog"], .shared-todo-comments')) {
+            return;
+        }
+        toggleComments();
+    };
     // One request at a time per todo. The ref, unlike the busy state, also stops the keyboard
     // paths (Enter in the editor or a picker), which disabled buttons do not cover.
     const inFlight = useRef(false);
@@ -346,17 +473,99 @@ export function TodoItem({
         if (!fullTodos || (pickerMode !== 'add-existing' && pickerMode !== 'make-parent')) {
             return excluded;
         }
-        const visible = new Set(todos.map((candidate) => candidate.id));
+        // Offered are the channel's active todos, all of them: the panel shows a page, and the
+        // todo wanted may not be loaded yet. Closed todos are not offered.
         for (const candidate of fullTodos) {
             const allowed = pickerMode === 'add-existing' ?
                 canBeSubtaskOf(fullTodos, candidate.id, todo.id) :
                 canBeSubtaskOf(fullTodos, todo.id, candidate.id);
-            if (!allowed || !visible.has(candidate.id)) {
+            if (!allowed || isClosed(candidate)) {
                 excluded.add(candidate.id);
             }
         }
         return excluded;
-    }, [fullTodos, pickerMode, todo.id, todos]);
+    }, [fullTodos, pickerMode, todo.id]);
+    const statusControl = !editing && (
+        <div ref={statusWrapperRef} className='shared-todo-status-wrap'>
+            {canWrite ? (
+                <button
+                    ref={statusButtonRef}
+                    type='button'
+                    className={`shared-todo-status shared-todo-status--${todo.status}`}
+                    disabled={busy}
+                    aria-label={t(currentStatusDetails.label)}
+                    aria-haspopup='listbox'
+                    aria-expanded={statusMenuOpen}
+                    aria-controls={`shared-todo-status-menu-${todo.id}`}
+                    onClick={toggleStatusMenu}
+                >
+                    <span aria-hidden='true'>{currentStatusDetails.icon}</span>
+                    <span>{t(currentStatusDetails.label)}</span>
+                </button>
+            ) : (
+                <span className={`shared-todo-status shared-todo-status--${todo.status}`}>
+                    <span aria-hidden='true'>{currentStatusDetails.icon}</span>
+                    <span>{t(currentStatusDetails.label)}</span>
+                </span>
+            )}
+            {statusMenuOpen && !blockedPrompt && (
+                <div
+                    ref={statusListRef}
+                    id={`shared-todo-status-menu-${todo.id}`}
+                    className='shared-todo-status-menu'
+                    role='listbox'
+                    aria-label={t('status')}
+                    aria-activedescendant={`shared-todo-status-${todo.id}-${statuses[activeStatusIndex]}`}
+                    tabIndex={-1}
+                    onKeyDown={statusKeyDown}
+                >
+                    {statuses.map((status, index) => (
+                        <button
+                            id={`shared-todo-status-${todo.id}-${status}`}
+                            key={status}
+                            type='button'
+                            role='option'
+                            tabIndex={-1}
+                            aria-selected={status === todo.status}
+                            className={index === activeStatusIndex ? 'active' : ''}
+                            onMouseEnter={() => setActiveStatusIndex(index)}
+                            onClick={() => chooseStatus(status)}
+                        >
+                            <span aria-hidden='true'>{statusDetails[status].icon}</span>
+                            <span>{t(statusDetails[status].label)}</span>
+                        </button>
+                    ))}
+                </div>
+            )}
+            {statusMenuOpen && blockedPrompt && (
+                <div className='shared-todo-blocked-prompt' role='dialog' aria-label={t('statusBlocked')}>
+                    <label>
+                        <span>{t('reason')}</span>
+                        <input
+                            autoFocus={true}
+                            value={blockedReason}
+                            maxLength={1000}
+                            aria-label={t('reason')}
+                            onChange={(event) => setBlockedReason(event.target.value)}
+                            onKeyDown={(event) => {
+                                if (event.key === 'Escape') {
+                                    event.preventDefault();
+                                    closeStatusMenu();
+                                } else if (event.key === 'Enter' && blockedReason.trim()) {
+                                    event.preventDefault();
+                                    confirmBlocked();
+                                }
+                            }}
+                        />
+                    </label>
+                    <div>
+                        <button type='button' onClick={() => setBlockedPrompt(false)}>{t('cancel')}</button>
+                        <button type='button' className='primary' disabled={!blockedReason.trim() || busy} onClick={confirmBlocked}>{t('confirm')}</button>
+                    </div>
+                </div>
+            )}
+        </div>
+    );
 
     return (
         <article
@@ -376,86 +585,7 @@ export function TodoItem({
                     </button>
                 ) : null}
             </span>
-            <div ref={statusWrapperRef} className='shared-todo-status-wrap'>
-                {canWrite && !editing ? (
-                    <button
-                        ref={statusButtonRef}
-                        type='button'
-                        className={`shared-todo-status shared-todo-status--${todo.status}`}
-                        disabled={busy}
-                        aria-label={t(currentStatusDetails.label)}
-                        aria-haspopup='listbox'
-                        aria-expanded={statusMenuOpen}
-                        aria-controls={`shared-todo-status-menu-${todo.id}`}
-                        onClick={toggleStatusMenu}
-                    >
-                        <span aria-hidden='true'>{currentStatusDetails.icon}</span>
-                        <span>{t(currentStatusDetails.label)}</span>
-                    </button>
-                ) : (
-                    <span className={`shared-todo-status shared-todo-status--${todo.status}`}>
-                        <span aria-hidden='true'>{currentStatusDetails.icon}</span>
-                        <span>{t(currentStatusDetails.label)}</span>
-                    </span>
-                )}
-                {statusMenuOpen && !blockedPrompt && (
-                    <div
-                        ref={statusListRef}
-                        id={`shared-todo-status-menu-${todo.id}`}
-                        className='shared-todo-status-menu'
-                        role='listbox'
-                        aria-label={t('status')}
-                        aria-activedescendant={`shared-todo-status-${todo.id}-${statuses[activeStatusIndex]}`}
-                        tabIndex={-1}
-                        onKeyDown={statusKeyDown}
-                    >
-                        {statuses.map((status, index) => (
-                            <button
-                                id={`shared-todo-status-${todo.id}-${status}`}
-                                key={status}
-                                type='button'
-                                role='option'
-                                tabIndex={-1}
-                                aria-selected={status === todo.status}
-                                className={index === activeStatusIndex ? 'active' : ''}
-                                onMouseEnter={() => setActiveStatusIndex(index)}
-                                onClick={() => chooseStatus(status)}
-                            >
-                                <span aria-hidden='true'>{statusDetails[status].icon}</span>
-                                <span>{t(statusDetails[status].label)}</span>
-                            </button>
-                        ))}
-                    </div>
-                )}
-                {statusMenuOpen && blockedPrompt && (
-                    <div className='shared-todo-blocked-prompt' role='dialog' aria-label={t('statusBlocked')}>
-                        <label>
-                            <span>{t('reason')}</span>
-                            <input
-                                autoFocus={true}
-                                value={blockedReason}
-                                maxLength={1000}
-                                aria-label={t('reason')}
-                                onChange={(event) => setBlockedReason(event.target.value)}
-                                onKeyDown={(event) => {
-                                    if (event.key === 'Escape') {
-                                        event.preventDefault();
-                                        closeStatusMenu();
-                                    } else if (event.key === 'Enter' && blockedReason.trim()) {
-                                        event.preventDefault();
-                                        confirmBlocked();
-                                    }
-                                }}
-                            />
-                        </label>
-                        <div>
-                            <button type='button' onClick={() => setBlockedPrompt(false)}>{t('cancel')}</button>
-                            <button type='button' className='primary' disabled={!blockedReason.trim() || busy} onClick={confirmBlocked}>{t('confirm')}</button>
-                        </div>
-                    </div>
-                )}
-            </div>
-            <div className='shared-todo-item__body'>
+            <div className='shared-todo-item__body' onClick={bodyClick}>
                 {editing ? (
                     <div className='shared-todo-edit'>
                         <AutoTextarea autoFocus={true} value={message} maxLength={4000} aria-label={t('message')} onChange={(event) => setMessage(event.target.value)} onKeyDown={editKeyDown}/>
@@ -475,6 +605,7 @@ export function TodoItem({
                 ) : (
                     <>
                         <div className='shared-todo-item__title-row'>
+                            {statusControl}
                             <Markdown className='shared-todo-item__message' text={todo.message} siteURL={siteURL}/>
                             {todo.subtask_count > 0 && <span className='shared-todo-progress'>{todo.subtask_done_count}/{todo.subtask_count}</span>}
                             {todo.auto_complete && <span className='shared-todo-auto-chip' title={t('autoComplete')}>{t('auto')}</span>}
@@ -500,6 +631,17 @@ export function TodoItem({
                                 disabled={!canWrite || busy}
                                 onClick={() => setPickerMode((mode) => mode === 'assignee' ? '' : 'assignee')}
                             />
+                            {Boolean(todo.comment_count) && (
+                                <button
+                                    type='button'
+                                    className='shared-todo-comment-count'
+                                    aria-label={t('commentsCount', {count: todo.comment_count ?? 0})}
+                                    aria-expanded={commentsOpen}
+                                    onClick={toggleComments}
+                                >
+                                    💬 {todo.comment_count}
+                                </button>
+                            )}
                             {pickerMode === 'assignee' && (
                                 <AssigneePicker
                                     channelId={todo.channel_id}
@@ -511,9 +653,68 @@ export function TodoItem({
                             )}
                         </div>
                         <div className='shared-todo-item__meta'>
-                            {closed ? t(cancelled ? 'cancelledBy' : 'completedBy', {user: userLabel(todo.completed_by), date: formatDate(todo.completed_at)}) : t('createdBy', {user: userLabel(todo.creator_id), date: formatDate(todo.create_at)})}
+                            {todo.created_via && todo.created_via !== todo.creator_id ?
+                                t('createdByVia', {user: userLabel(todo.creator_id), via: userLabel(todo.created_via), date: formatDate(todo.create_at)}) :
+                                t('createdBy', {user: userLabel(todo.creator_id), date: formatDate(todo.create_at)})}
+                            {closed && <> · {t(cancelled ? 'cancelledBy' : 'completedBy', {user: userLabel(todo.completed_by), date: formatDate(todo.completed_at)})}</>}
                             {closed && todo.auto_completed && <span className='shared-todo-auto-completed'> · {t('closedAutomatically')}</span>}
                         </div>
+                        {commentsOpen && (
+                            <section className='shared-todo-comments'>
+                                {commentsLoading && !comments.length && <div className='shared-todo-comments__state'>{t('loading')}</div>}
+                                {!commentsLoading && commentsTotal === 0 && <div className='shared-todo-comments__state'>{t('noComments')}</div>}
+                                {comments.length < commentsTotal && (
+                                    <button
+                                        type='button'
+                                        className='shared-todo-comments__earlier'
+                                        disabled={commentsLoading || commentBusy}
+                                        onClick={showEarlierComments}
+                                    >
+                                        {t('showEarlierComments')}
+                                    </button>
+                                )}
+                                <div className='shared-todo-comments__list'>
+                                    {[...comments].reverse().map((comment) => (
+                                        <div className='shared-todo-comment' key={comment.id}>
+                                            <div className='shared-todo-comment__header'>
+                                                <strong>
+                                                    {comment.created_via && comment.created_via !== comment.user_id ?
+                                                        t('commentVia', {author: userLabel(comment.user_id), via: userLabel(comment.created_via)}) :
+                                                        userLabel(comment.user_id)}
+                                                </strong>
+                                                <span>{formatDate(comment.create_at)}</span>
+                                            </div>
+                                            <Markdown className='shared-todo-comment__message' text={comment.message} siteURL={siteURL}/>
+                                            {comment.can_delete && confirmingCommentId !== comment.id && (
+                                                <button type='button' className='shared-todo-comment__delete' disabled={commentBusy} onClick={() => setConfirmingCommentId(comment.id)}>{t('deleteComment')}</button>
+                                            )}
+                                            {confirmingCommentId === comment.id && (
+                                                <div className='shared-todo-comment__confirm'>
+                                                    <span>{t('deleteCommentQuestion')}</span>
+                                                    <button type='button' disabled={commentBusy} onClick={() => setConfirmingCommentId('')}>{t('cancel')}</button>
+                                                    <button type='button' className='danger' disabled={commentBusy} onClick={() => void deleteComment(comment.id)}>{t('confirmDelete')}</button>
+                                                </div>
+                                            )}
+                                        </div>
+                                    ))}
+                                </div>
+                                {canWrite && (
+                                    <div className='shared-todo-comment-form'>
+                                        <AutoTextarea
+                                            textareaRef={commentTextareaRef}
+                                            value={commentText}
+                                            maxLength={4000}
+                                            aria-label={t('comment')}
+                                            placeholder={t('writeComment')}
+                                            disabled={commentBusy}
+                                            onChange={(event) => setCommentText(event.target.value)}
+                                            onKeyDown={commentKeyDown}
+                                        />
+                                        <button type='button' disabled={commentBusy || !commentText.trim()} onClick={() => void submitComment()}>{t('sendComment')}</button>
+                                    </div>
+                                )}
+                            </section>
+                        )}
                     </>
                 )}
             </div>
@@ -525,6 +726,7 @@ export function TodoItem({
                             {!confirmingDelete && (
                                 <>
                                     <button type='button' role='menuitem' disabled={!canWrite || busy} onClick={beginEdit}>{t('edit')}</button>
+                                    <button type='button' role='menuitem' disabled={!canWrite || busy} onClick={openCommentForm}>{t('addComment')}</button>
                                     <button type='button' role='menuitem' disabled={!canWrite || busy} onClick={() => openPicker('assignee')}>{t('assign')}</button>
                                     {todo.assignee_id && <button type='button' role='menuitem' disabled={!canWrite || busy} onClick={() => void run(() => onAssign(todo, ''))}>{t('unassign')}</button>}
                                     {canWrite && onAddSubtask && <button type='button' role='menuitem' disabled={busy} onClick={() => { onAddSubtask(todo); setMenuOpen(false); }}>{t('addSubtask')}</button>}
