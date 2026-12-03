@@ -25,6 +25,10 @@ await context.addCookies([
     {name: 'MMAUTHTOKEN', value: token, url},
     {name: 'MMUSERID', value: userId, url},
 ]);
+// Skip the "view in the desktop app or the browser?" landing page.
+await context.addInitScript(() => {
+    window.localStorage.setItem('__landingPageSeen__', 'true');
+});
 const page = await context.newPage();
 
 // Errors thrown by the plugin's bundle, e.g. a JSX runtime the server does not provide.
@@ -46,6 +50,12 @@ page.on('console', (message) => {
 let ok = false;
 try {
     await page.goto(`${url}/${team}/channels/${channel}`, {waitUntil: 'domcontentloaded'});
+    // Should the landing page still appear (its storage key differs between versions), choose
+    // the browser.
+    const inBrowser = page.getByText('View in Browser');
+    if (await inBrowser.waitFor({timeout: 10_000}).then(() => true, () => false)) {
+        await inBrowser.click();
+    }
 
     // The app bar icon is registered in the plugin's initialize(): seeing it means the bundle
     // loaded and ran. Clicking it renders the right-hand sidebar, i.e. the plugin's React tree.
