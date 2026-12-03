@@ -142,6 +142,7 @@ export interface AddFormState {
 }
 
 export interface PluginState {
+    schemaVersion: number;
     channels: Record<string, ChannelListState | undefined>;
     assigned: AssignedListState;
     rhsTab: RhsTab;

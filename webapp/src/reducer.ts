@@ -19,6 +19,7 @@ import {PAGE_SIZE} from './types';
 import type {ChannelListState, PluginState, Todo, TodoViewState} from './types';
 
 export const initialState: PluginState = {
+    schemaVersion: 1,
     channels: {},
     assigned: {todos: [], total: 0, limit: PAGE_SIZE, loading: false, error: '', loaded: false},
     rhsTab: 'channel',
@@ -77,6 +78,12 @@ function upsertTodo(list: ChannelListState, todo: Todo, created: boolean): Chann
 }
 
 export function reducer(state: PluginState = initialState, action: PluginAction): PluginState {
+    // Mattermost retains this slice when a live plugin update replaces its reducer.
+    // Old releases cached flat channel lists, not active/closed pages. Invalidate only
+    // server-backed caches once; keep the source-linked add form and user preferences.
+    if (state.schemaVersion !== initialState.schemaVersion) {
+        state = {...state, schemaVersion: initialState.schemaVersion, channels: {}, assigned: initialState.assigned};
+    }
     switch (action.type) {
     case CHANNEL_REQUESTED: {
         const list = state.channels[action.channelId] ?? emptyChannel(action.channelId);
