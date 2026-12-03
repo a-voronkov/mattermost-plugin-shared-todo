@@ -96,6 +96,7 @@ export function TodoItem({
     const [commentsTotal, setCommentsTotal] = useState(0);
     const [commentsLimit, setCommentsLimit] = useState(PAGE_SIZE);
     const [commentsLoading, setCommentsLoading] = useState(false);
+    const [commentsError, setCommentsError] = useState('');
     const [commentText, setCommentText] = useState('');
     const [commentBusy, setCommentBusy] = useState(false);
     const [confirmingCommentId, setConfirmingCommentId] = useState('');
@@ -109,7 +110,7 @@ export function TodoItem({
     const restoreStatusFocusRef = useRef(false);
     const statusBaseline = useRef<Todo>(todo);
     const currentStatusDetails = statusDetails[todo.status] ?? statusDetails.open;
-    const commentTextareaRef = useRef<HTMLTextAreaElement>(null);
+    const commentTextareaRef = useRef<HTMLTextAreaElement | null>(null);
     const commentInFlight = useRef(false);
     const commentsRequest = useRef(0);
     const commentsLimitRef = useRef(commentsLimit);
@@ -161,12 +162,15 @@ export function TodoItem({
             }
             setComments(response.comments);
             setCommentsTotal(response.total);
+            setCommentsError('');
             const {users: known, onNeedUsers: needUsers} = latest.current;
             const missingIds = response.comments.flatMap((comment) => [comment.user_id, comment.created_via ?? '']).filter((id) => id && !known[id]);
             needUsers?.(missingIds);
         } catch (error) {
+            // Shown in the comments, where it happened: an empty list here would read as
+            // "no comments".
             if (request === commentsRequest.current) {
-                latest.current.onError(errorMessage(error));
+                setCommentsError(errorMessage(error));
             }
         } finally {
             if (request === commentsRequest.current) {
@@ -175,15 +179,16 @@ export function TodoItem({
         }
     }, [client, todo.channel_id, todo.id]);
 
-    // Open comments load, and load again when the count changes (somebody commented: the list
-    // was refreshed by the WebSocket event).
+    // Open comments load, and load again whenever the todo is refetched: a change to its
+    // comments is announced by an event that refreshes the list, and the count alone does not
+    // show every change (one comment added and another deleted leave it as it was).
     useEffect(() => {
         if (commentsOpen) {
             void loadComments(commentsLimitRef.current);
         } else {
             commentsRequest.current++;
         }
-    }, [commentsOpen, loadComments, todo.comment_count]);
+    }, [commentsOpen, loadComments, todo]);
 
     const openCommentForm = () => {
         setCommentsOpen(true);
@@ -192,9 +197,9 @@ export function TodoItem({
     };
     const toggleComments = () => setCommentsOpen((open) => !open);
     const showEarlierComments = () => {
-        const nextLimit = commentsLimitRef.current + PAGE_SIZE;
-        setCommentsLimit(nextLimit);
-        void loadComments(nextLimit);
+        const limit = commentsLimitRef.current + PAGE_SIZE;
+        setCommentsLimit(limit);
+        void loadComments(limit);
     };
     const submitComment = async () => {
         const text = commentText.trim();
@@ -206,9 +211,10 @@ export function TodoItem({
         try {
             await client.addComment(todo.channel_id, todo.id, text);
             setCommentText('');
-            const nextLimit = commentsLimitRef.current + 1;
-            setCommentsLimit(nextLimit);
-            await loadComments(nextLimit);
+            // One more on screen, so that the new comment does not push an older one out.
+            const limit = commentsLimitRef.current + 1;
+            setCommentsLimit(limit);
+            await loadComments(limit);
             await onCommentsChanged?.(todo);
         } catch (error) {
             onError(errorMessage(error));
@@ -230,6 +236,9 @@ export function TodoItem({
             await onCommentsChanged?.(todo);
         } catch (error) {
             onError(errorMessage(error));
+            // It may be gone already (deleted by someone else): show what is there now.
+            setConfirmingCommentId('');
+            void loadComments(commentsLimitRef.current);
         } finally {
             commentInFlight.current = false;
             setCommentBusy(false);
@@ -237,8 +246,8 @@ export function TodoItem({
     };
     const commentKeyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
         if (event.key === 'Escape') {
+            // Leaves the box; the draft stays until it is sent or erased.
             event.preventDefault();
-            setCommentText('');
             event.currentTarget.blur();
         } else if (event.key === 'Enter' && !event.shiftKey) {
             event.preventDefault();
@@ -246,11 +255,12 @@ export function TodoItem({
         }
     };
     const bodyClick = (event: React.MouseEvent<HTMLDivElement>) => {
-        if (editing || window.getSelection()?.toString()) {
+        // A second click of a double-click selects a word, it does not toggle again.
+        if (editing || event.detail > 1 || window.getSelection()?.toString()) {
             return;
         }
         const target = event.target as Element;
-        if (target.closest('a, button, input, textarea, select, label, [role="menu"], [role="listbox"], [role="dialog"], .shared-todo-comments')) {
+        if (target.closest('a, button, input, textarea, select, label, img, [role="button"], [role="menu"], [role="listbox"], [role="dialog"], .shared-todo-comments')) {
             return;
         }
         toggleComments();
@@ -662,7 +672,8 @@ export function TodoItem({
                         {commentsOpen && (
                             <section className='shared-todo-comments'>
                                 {commentsLoading && !comments.length && <div className='shared-todo-comments__state'>{t('loading')}</div>}
-                                {!commentsLoading && commentsTotal === 0 && <div className='shared-todo-comments__state'>{t('noComments')}</div>}
+                                {commentsError && <div className='shared-todo-comments__state shared-todo-comments__error' role='alert'>{commentsError}</div>}
+                                {!commentsLoading && !commentsError && commentsTotal === 0 && <div className='shared-todo-comments__state'>{t('noComments')}</div>}
                                 {comments.length < commentsTotal && (
                                     <button
                                         type='button'
@@ -706,7 +717,8 @@ export function TodoItem({
                                             maxLength={4000}
                                             aria-label={t('comment')}
                                             placeholder={t('writeComment')}
-                                            disabled={commentBusy}
+                                            readOnly={commentBusy}
+                                            aria-busy={commentBusy}
                                             onChange={(event) => setCommentText(event.target.value)}
                                             onKeyDown={commentKeyDown}
                                         />

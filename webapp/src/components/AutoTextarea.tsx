@@ -3,7 +3,8 @@ import React, {useLayoutEffect, useRef} from 'react';
 type Props = React.TextareaHTMLAttributes<HTMLTextAreaElement> & {textareaRef?: React.MutableRefObject<HTMLTextAreaElement | null>};
 
 export function AutoTextarea({value, textareaRef, ...props}: Props): React.ReactElement {
-    const localRef = useRef<HTMLTextAreaElement>(null);
+    // `| null` makes it a mutable ref under React 18's types too, so the callback ref can set it.
+    const localRef = useRef<HTMLTextAreaElement | null>(null);
     useLayoutEffect(() => {
         if (localRef.current) {
             localRef.current.style.height = 'auto';

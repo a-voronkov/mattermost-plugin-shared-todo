@@ -67,6 +67,27 @@ describe('reducer', () => {
         expect(state.channels['channel-1']?.closed.total).toBe(1);
     });
 
+    it('adds a created todo, but leaves a paged-out one to the refresh', () => {
+        const loaded = reducer(initialState, channelReceived('active', 20, response));
+        const elsewhere = {...openTodo, id: 'todo-9', status: 'done' as const, revision: 4};
+        const ignored = reducer(loaded, todoUpserted(elsewhere));
+        expect(ignored.channels['channel-1']).toBe(loaded.channels['channel-1']);
+
+        const created = {...openTodo, id: 'todo-10'};
+        const state = reducer(loaded, todoUpserted(created, true));
+        expect(state.channels['channel-1']?.active.todos.map((todo) => todo.id)).toEqual(['todo-10', 'todo-1']);
+        expect(state.channels['channel-1']).toMatchObject({open_count: 2});
+        expect(state.channels['channel-1']?.active.total).toBe(2);
+    });
+
+    it('keeps the channel counts of the newer answer when the views answer out of order', () => {
+        const closedFirst = reducer(initialState, channelReceived('closed', 20, {...response, revision: 5, todos: [], open_count: 3, done_count: 7, total: 7}));
+        const state = reducer(closedFirst, channelReceived('active', 20, {...response, revision: 4, open_count: 2, done_count: 6}));
+
+        expect(state.channels['channel-1']).toMatchObject({revision: 5, open_count: 3, done_count: 7});
+        expect(state.channels['channel-1']?.active).toMatchObject({loaded: true, total: 1});
+    });
+
     it('does not count active descendants as additional page units', () => {
         const child = {...openTodo, id: 'child-1', parent_id: openTodo.id, message: 'Child'};
         const loaded = reducer(initialState, channelReceived('active', 20, {...response, todos: [openTodo, child], open_count: 2, total: 1}));

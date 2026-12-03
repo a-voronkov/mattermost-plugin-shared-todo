@@ -7,7 +7,7 @@ const en = {
     tabCompleted: 'Completed',
     emptyChannel: 'No active todos in this channel.',
     emptyAssigned: 'No todos are assigned to you.',
-    emptyCompleted: 'No closed todos in this channel',
+    emptyCompleted: 'No closed todos in this channel.',
     showMore: 'Show more',
     loading: 'Loading…',
     retry: 'Retry',
@@ -69,7 +69,7 @@ const en = {
     auto: 'auto',
     closedAutomatically: 'Closed automatically',
     subtask: 'subtask',
-    commentsCount: '{count} comments',
+    commentsCount: 'Comments: {count}',
     showEarlierComments: 'Show earlier comments',
     commentVia: '{author} via {via}',
     deleteComment: 'Delete',
@@ -77,7 +77,7 @@ const en = {
     noComments: 'No comments yet',
     comment: 'Comment',
     writeComment: 'Write a comment…',
-    sendComment: 'Comment',
+    sendComment: 'Send',
 };
 
 type Dictionary = {[Key in keyof typeof en]: string};
@@ -91,7 +91,7 @@ const ru: Dictionary = {
     tabCompleted: 'Завершённые',
     emptyChannel: 'В этом канале нет активных задач.',
     emptyAssigned: 'Вам не назначено задач.',
-    emptyCompleted: 'В этом канале нет закрытых задач',
+    emptyCompleted: 'В этом канале нет закрытых задач.',
     showMore: 'Показать ещё',
     loading: 'Загрузка…',
     retry: 'Повторить',

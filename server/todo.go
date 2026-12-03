@@ -36,8 +36,9 @@ const (
 	MaxCommentLength = 4000
 	// MaxCommentsPerTodo bounds the comments of one todo.
 	MaxCommentsPerTodo = 500
-	// MaxPageSize bounds the limit of a paginated list.
-	MaxPageSize = 200
+	// MaxPageSize bounds the limit of a paginated list. Clients grow the limit to show more (see
+	// DESIGN.md, Pages), so it covers every view: the open todos and the comments of one todo.
+	MaxPageSize = 1000
 )
 
 // Todo is one item of a channel's shared todo list. Todos of a channel form a forest through

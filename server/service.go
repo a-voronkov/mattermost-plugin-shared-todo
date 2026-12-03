@@ -222,15 +222,15 @@ func (s *Service) checkOnBehalf(actorID string, channel *model.Channel, userID s
 	if userID == actorID {
 		return nil
 	}
-	if !model.IsValidId(userID) {
-		return badRequest("unknown user to act for")
-	}
 	actor, appErr := s.api.GetUser(actorID)
 	if appErr != nil {
 		return errors.Wrap(appErr, "failed to load the requesting user")
 	}
 	if !actor.IsBot {
 		return forbidden("only a bot can act for another user")
+	}
+	if !model.IsValidId(userID) {
+		return badRequest("unknown user to act for")
 	}
 	user, appErr := s.api.GetUser(userID)
 	if appErr != nil {
@@ -241,6 +241,10 @@ func (s *Service) checkOnBehalf(actorID string, channel *model.Channel, userID s
 	}
 	if _, appErr = s.api.GetChannelMember(channel.Id, userID); appErr != nil {
 		return lookupFailed(appErr, badRequest("the user to act for must be a member of the channel"), "the membership of the user to act for")
+	}
+	// What the bot writes for someone must be something they could write themselves.
+	if !s.canWrite(userID, channel) {
+		return forbidden("the user to act for cannot change the todos of this channel")
 	}
 	return nil
 }

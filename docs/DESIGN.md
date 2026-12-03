@@ -69,8 +69,8 @@ type Comment struct {
 `creator_id` is the user who created the todo. A bot (an agent) may create a todo **for**
 someone: it passes `creator_id` on create (and `author_id` on a comment). Then the todo's
 creator is that user and `created_via` is the bot. Only bots may name another user, and the
-user must be an active member of the channel (403 for a person naming someone else, 400 for a
-non-member). The creator gets the creator's notifications (completed, cancelled, blocked);
+user must be an active member of the channel who may change its todos (403 for a person
+naming someone else or for a member who may only read, 400 for a non-member). The creator gets the creator's notifications (completed, cancelled, blocked);
 both the creator and the bot may delete the todo. History records the bot as the actor of
 the creation, with `creator_id` and `created_via` among its changes.
 
@@ -84,8 +84,10 @@ A comment does not change the todo: its `revision` and `update_at` stay, so an a
 `expected_revision` is not broken by somebody's comment. The todo's `comment_count` (stored
 in the channel list) does change, which gives the channel list its next revision and sends
 `todos_changed` (with the todo's unchanged revision) and `assigned_changed` to its assignee.
-To notice new comments, compare `comment_count`. Comments are deleted with their todo
-(also when it is pruned).
+These events are sent after every added or deleted comment, even when the count ends up as
+it was (one comment added while another was deleted) or could not be updated: a client
+showing a todo's comments reloads them on such an event, not only when `comment_count`
+changes. Comments are deleted with their todo (also when it is pruned).
 
 ### Statuses
 
@@ -145,7 +147,8 @@ Todos of a channel form trees through `parent_id`:
   failure is logged but does not fail the channel list; the next load retries. There is no
   process-local repair queue to lose on restart. Until the affected user loads that channel,
   a missing ref can still be absent from "Assigned to me" and the daily summary.
-- `cmt_<todoID>` — JSON `{"channel_id", "comments": [Comment…]}`, oldest first, at most 500.
+- `cmt_<todoID>` — JSON `{"channel_id", "comments": [Comment…]}`, oldest first, at most 500
+  comments and 2 MiB.
   Kept apart from `ch_<channelID>` so that the list, read and written whole by every change,
   does not grow with comments; the list holds only `comment_count`. A comment is stored
   first and its count after: a count that a failure left behind is repaired the next time
@@ -170,7 +173,7 @@ session or a bot's access token alike.
   one, write permission and being its author, the bot that wrote it for them, or a channel
   admin (as for deleting todos, any member of a DM/GM).
 - **Acting for someone** (`creator_id` on create, `author_id` on a comment): only bots, for
-  an active member of the channel.
+  an active member of the channel who has write permission in it.
 - **Assignee** must be a current member of the channel and not deactivated: a person or a
   bot, except the plugin's own bot `shared-todo`.
 
@@ -213,7 +216,7 @@ The list is flat; clients build the tree from `parent_id`. A todo whose parent i
 not in the response (e.g. an active subtask of a closed parent while closed todos are
 hidden) is shown at the top level.
 
-**Pages.** The channel list, "Assigned to me" and comments take `limit` (1–200) and
+**Pages.** The channel list, "Assigned to me" and comments take `limit` (1–1000) and
 `offset` (0 or more) and answer with `total`, the number of units in the whole view; without
 `limit` everything from `offset` on. The channel list is paginated only with `status`:
 
@@ -223,7 +226,8 @@ hidden) is shown at the top level.
 - `status=closed` — a unit is a closed todo, most recently closed first.
 
 Clients that show "Show more" request offset 0 with a growing limit, so a list that changed
-between two requests neither skips nor repeats todos. `limit` or `offset` without `status`
+between two requests neither skips nor repeats todos. A limit past 1000 is read as
+consecutive pages of 1000 (offsets 0, 1000, …), joined without repeats. `limit` or `offset` without `status`
 is a 400; the legacy `include_done` form returns everything, without `total`.
 
 Requests that ask for the state a todo already has (complete a done todo, reopen an

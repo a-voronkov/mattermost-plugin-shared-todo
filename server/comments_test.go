@@ -321,7 +321,7 @@ func TestHTTPCommentsAndPages(t *testing.T) {
 	assert.Contains(t, rec.Body.String(), `"comment_count":1`)
 
 	assert.Equal(t, http.StatusBadRequest, do(http.MethodGet, base+"/todos?status=active&limit=0", "").Code)
-	assert.Equal(t, http.StatusBadRequest, do(http.MethodGet, base+"/todos?status=active&limit=201", "").Code)
+	assert.Equal(t, http.StatusBadRequest, do(http.MethodGet, base+"/todos?status=active&limit=1001", "").Code)
 	assert.Equal(t, http.StatusBadRequest, do(http.MethodGet, base+"/todos?status=closed&offset=-1", "").Code)
 	assert.Equal(t, http.StatusBadRequest, do(http.MethodGet, base+"/todos?limit=5", "").Code, "a page needs a view")
 
@@ -332,4 +332,142 @@ func TestHTTPCommentsAndPages(t *testing.T) {
 	rec = do(http.MethodDelete, base+"/todos/"+todo.ID+"/comments/"+comment.ID, "")
 	assert.Equal(t, http.StatusNoContent, rec.Code, rec.Body.String())
 	assert.Equal(t, 0, f.stored(t, todo.ID).CommentCount)
+}
+
+func TestStoredCommentIsASuccessEvenIfItsCountFails(t *testing.T) {
+	f := newFixture(t)
+	todo, err := f.svc.Create(f.alice.Id, f.town.Id, CreateRequest{Message: "todo"})
+	require.NoError(t, err)
+	// Every attempt of the count update loses its race: the comment is stored, the count not.
+	var hook func(key string)
+	hook = func(key string) {
+		if key != channelKey(f.town.Id) {
+			f.api.beforeCAS = hook
+			return
+		}
+		f.api.casFailures = storeRetries
+	}
+	f.api.beforeCAS = hook
+	events := len(f.api.eventsNamed(WSEventTodosChanged))
+
+	c, err := f.svc.AddComment(f.alice.Id, f.town.Id, todo.ID, AddCommentRequest{Message: "kept"})
+	require.NoError(t, err, "a stored comment is never reported as failed: a retry would store it twice")
+	assert.Equal(t, "kept", c.Message)
+	assert.Equal(t, 0, f.stored(t, todo.ID).CommentCount)
+	assert.Len(t, f.api.eventsNamed(WSEventTodosChanged), events+1, "the channel still hears of it")
+
+	// The next read repairs the count and tells the channel.
+	got, err := f.svc.Comments(f.bob.Id, f.town.Id, todo.ID, page{limit: -1})
+	require.NoError(t, err)
+	assert.Equal(t, 1, got.Total)
+	assert.Equal(t, 1, f.stored(t, todo.ID).CommentCount)
+	assert.Len(t, f.api.eventsNamed(WSEventTodosChanged), events+2)
+}
+
+func TestCommentEventsKeepTheTodoRevision(t *testing.T) {
+	f := newFixture(t)
+	todo, err := f.svc.Create(f.alice.Id, f.town.Id, CreateRequest{Message: "todo", AssigneeID: f.bob.Id})
+	require.NoError(t, err)
+	assigned := len(f.api.eventsNamed(WSEventAssignedChanged))
+
+	_, err = f.svc.AddComment(f.alice.Id, f.town.Id, todo.ID, AddCommentRequest{Message: "note"})
+	require.NoError(t, err)
+	events := f.api.eventsNamed(WSEventTodosChanged)
+	last := events[len(events)-1]
+	assert.Equal(t, todo.ID, last.Payload["todo_ids"])
+	assert.JSONEq(t, `{"`+todo.ID+`":1}`, last.Payload["revisions"].(string))
+	byUser := f.api.eventsNamed(WSEventAssignedChanged)[assigned:]
+	require.Len(t, byUser, 1)
+	assert.Equal(t, f.bob.Id, byUser[0].Broadcast.UserId)
+}
+
+func TestPrunedTodosTakeTheirComments(t *testing.T) {
+	f := newFixture(t)
+	f.cfg.MaxDoneTodosPerChannel = json.RawMessage(`1`)
+	old, err := f.svc.Create(f.alice.Id, f.town.Id, CreateRequest{Message: "old"})
+	require.NoError(t, err)
+	_, err = f.svc.AddComment(f.alice.Id, f.town.Id, old.ID, AddCommentRequest{Message: "note"})
+	require.NoError(t, err)
+	_, err = f.svc.Complete(f.alice.Id, f.town.Id, old.ID)
+	require.NoError(t, err)
+	newer, err := f.svc.Create(f.alice.Id, f.town.Id, CreateRequest{Message: "newer"})
+	require.NoError(t, err)
+	_, err = f.svc.Complete(f.alice.Id, f.town.Id, newer.ID)
+	require.NoError(t, err)
+
+	list, err := f.svc.List(f.alice.Id, f.town.Id, true)
+	require.NoError(t, err)
+	require.Len(t, list.Todos, 1, "the oldest closed todo was pruned")
+	assert.Nil(t, f.api.kv[commentKey(old.ID)])
+}
+
+func TestBotDeletesWhatItCreatedForSomeone(t *testing.T) {
+	f := newFixture(t)
+	agent := f.addAgent(t)
+	todo, err := f.svc.Create(agent.Id, f.town.Id, CreateRequest{Message: "for alice", CreatorID: f.alice.Id})
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusForbidden, statusOf(t, f.svc.Delete(f.bob.Id, f.town.Id, todo.ID)))
+	require.NoError(t, f.svc.Delete(agent.Id, f.town.Id, todo.ID))
+}
+
+func TestActingForSomeoneNeedsTheirWriteAccess(t *testing.T) {
+	f := newFixture(t)
+	agent := f.addAgent(t)
+	f.api.denied[permKey(f.bob.Id, f.town.Id, model.PermissionCreatePost)] = true
+
+	_, err := f.svc.Create(agent.Id, f.town.Id, CreateRequest{Message: "for bob", CreatorID: f.bob.Id})
+	assert.Equal(t, http.StatusForbidden, statusOf(t, err), "bob could not have written it")
+	todo, err := f.svc.Create(agent.Id, f.town.Id, CreateRequest{Message: "own"})
+	require.NoError(t, err)
+	_, err = f.svc.AddComment(agent.Id, f.town.Id, todo.ID, AddCommentRequest{Message: "as bob", AuthorID: f.bob.Id})
+	assert.Equal(t, http.StatusForbidden, statusOf(t, err))
+	_, err = f.svc.AddComment(agent.Id, f.town.Id, todo.ID, AddCommentRequest{Message: "as carol", AuthorID: f.carol.Id})
+	assert.Equal(t, http.StatusBadRequest, statusOf(t, err), "carol is not a member")
+
+	// A person naming someone else is refused as such, whatever the id looks like.
+	_, err = f.svc.Create(f.alice.Id, f.town.Id, CreateRequest{Message: "x", CreatorID: "not-an-id"})
+	assert.Equal(t, http.StatusForbidden, statusOf(t, err))
+}
+
+func TestAdminsAndDMMembersDeleteAnyComment(t *testing.T) {
+	f := newFixture(t)
+	todo, err := f.svc.Create(f.alice.Id, f.town.Id, CreateRequest{Message: "todo"})
+	require.NoError(t, err)
+	c, err := f.svc.AddComment(f.alice.Id, f.town.Id, todo.ID, AddCommentRequest{Message: "alice's"})
+	require.NoError(t, err)
+	f.api.granted[permKey(f.bob.Id, f.town.Id, model.PermissionManageChannelRoles)] = true
+	require.NoError(t, f.svc.DeleteComment(f.bob.Id, f.town.Id, todo.ID, c.ID))
+
+	dmTodo, err := f.svc.Create(f.alice.Id, f.dm.Id, CreateRequest{Message: "dm todo"})
+	require.NoError(t, err)
+	c, err = f.svc.AddComment(f.alice.Id, f.dm.Id, dmTodo.ID, AddCommentRequest{Message: "alice's"})
+	require.NoError(t, err)
+	require.NoError(t, f.svc.DeleteComment(f.bob.Id, f.dm.Id, dmTodo.ID, c.ID))
+
+	// An unknown comment is a 404 and writes nothing.
+	before := f.api.kv[commentKey(todo.ID)]
+	err = f.svc.DeleteComment(f.bob.Id, f.town.Id, todo.ID, model.NewId())
+	assert.Equal(t, http.StatusNotFound, statusOf(t, err))
+	assert.Equal(t, before, f.api.kv[commentKey(todo.ID)])
+}
+
+func TestClosedPageIsMostRecentlyClosedFirst(t *testing.T) {
+	f := newFixture(t)
+	var ids []string
+	for _, m := range []string{"a", "b", "c"} {
+		todo, err := f.svc.Create(f.alice.Id, f.town.Id, CreateRequest{Message: m})
+		require.NoError(t, err)
+		ids = append(ids, todo.ID)
+	}
+	// Closed in the order b, a, c.
+	for _, i := range []int{1, 0, 2} {
+		_, err := f.svc.Complete(f.alice.Id, f.town.Id, ids[i])
+		require.NoError(t, err)
+	}
+	resp, err := f.svc.ListView(f.alice.Id, f.town.Id, ListQuery{Status: viewClosed, Page: page{offset: 1, limit: 2}})
+	require.NoError(t, err)
+	require.Len(t, resp.Todos, 2)
+	assert.Equal(t, "a", resp.Todos[0].Message)
+	assert.Equal(t, "b", resp.Todos[1].Message)
+	assert.Equal(t, 3, *resp.Total)
 }

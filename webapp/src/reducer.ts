@@ -51,8 +51,12 @@ function updateView(view: TodoViewState, todo: Todo, keep: boolean, totalDelta: 
     return {...view, todos, total: Math.max(0, view.total + totalDelta)};
 }
 
-function upsertTodo(list: ChannelListState, todo: Todo): ChannelListState {
+function upsertTodo(list: ChannelListState, todo: Todo, created: boolean): ChannelListState {
     const previous = list.active.todos.find((item) => item.id === todo.id) ?? list.closed.todos.find((item) => item.id === todo.id);
+    if (!previous && !created) {
+        // Paged out: its old state, and so how the counts change, is unknown here.
+        return list;
+    }
     const hadActive = Boolean(previous && isActive(previous));
     const willBeActive = isActive(todo);
     const previousWasActiveRoot = Boolean(hadActive && (!previous?.parent_id || !list.active.todos.some((item) => item.id === previous?.parent_id)));
@@ -81,6 +85,14 @@ export function reducer(state: PluginState = initialState, action: PluginAction)
     }
     case CHANNEL_RECEIVED: {
         const list = state.channels[action.response.channel_id] ?? emptyChannel(action.response.channel_id);
+        // The two views load separately: an answer older than the other view's keeps the
+        // channel's counts that answer brought.
+        const shared = action.response.revision >= list.revision ? {
+            revision: action.response.revision,
+            open_count: action.response.open_count,
+            done_count: action.response.done_count,
+            can_write: action.response.can_write,
+        } : {};
         return {
             ...state,
             channels: {
@@ -88,10 +100,7 @@ export function reducer(state: PluginState = initialState, action: PluginAction)
                 [action.response.channel_id]: {
                     ...list,
                     channel_id: action.response.channel_id,
-                    revision: action.response.revision,
-                    open_count: action.response.open_count,
-                    done_count: action.response.done_count,
-                    can_write: action.response.can_write,
+                    ...shared,
                     [action.status]: {
                         todos: action.response.todos,
                         total: action.response.total,
@@ -116,7 +125,7 @@ export function reducer(state: PluginState = initialState, action: PluginAction)
         return {...state, assigned: {...state.assigned, loading: false, error: action.error}};
     case TODO_UPSERTED: {
         const list = state.channels[action.todo.channel_id];
-        const channels = list ? {...state.channels, [action.todo.channel_id]: upsertTodo(list, action.todo)} : state.channels;
+        const channels = list ? {...state.channels, [action.todo.channel_id]: upsertTodo(list, action.todo, action.created)} : state.channels;
         const hadAssigned = state.assigned.todos.some((todo) => todo.id === action.todo.id);
         const assignedTodos = state.assigned.todos.map((todo) => todo.id === action.todo.id ? {...todo, ...action.todo} : todo)
             .filter(isActive);

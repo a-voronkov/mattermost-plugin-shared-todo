@@ -18,7 +18,14 @@ import (
 // stay, so an agent's expected_revision is not broken by somebody's comment. The channel list's
 // revision does grow (CommentCount is stored in it), and the usual todos_changed event is sent.
 
-const commentKeyPrefix = "cmt_"
+const (
+	commentKeyPrefix = "cmt_"
+
+	// maxCommentRecordBytes bounds the stored comments of one todo, which every comment
+	// request reads (and every change writes) whole. 500 comments of 4000 characters could
+	// take several times more; past this size, as past MaxCommentsPerTodo, no comment is added.
+	maxCommentRecordBytes = 2 << 20
+)
 
 // Comment is one comment of a todo.
 type Comment struct {
@@ -89,7 +96,8 @@ func (s *Store) CommentCount(todoID string) (int, error) {
 }
 
 // updateComments applies fn to the todo's comments and stores the result atomically, retrying
-// on concurrent modification. An empty result deletes the record.
+// on concurrent modification. An empty result deletes the record. fn returns errUnchanged to
+// store nothing.
 func (s *Store) updateComments(todoID, channelID string, fn func(*commentRecord) error) error {
 	key := commentKey(todoID)
 	for i := 0; i < storeRetries; i++ {
@@ -100,6 +108,9 @@ func (s *Store) updateComments(todoID, channelID string, fn func(*commentRecord)
 		}
 		record.ChannelID = channelID
 		if err = fn(record); err != nil {
+			if errors.Is(err, errUnchanged) {
+				return nil
+			}
 			return err
 		}
 		var ok bool
@@ -113,6 +124,9 @@ func (s *Store) updateComments(todoID, channelID string, fn func(*commentRecord)
 			updated, merr := json.Marshal(record)
 			if merr != nil {
 				return errors.Wrap(merr, "failed to encode todo comments")
+			}
+			if len(updated) > maxCommentRecordBytes && len(updated) > len(raw) {
+				return tooManyComments()
 			}
 			ok, appErr = s.api.KVSetWithOptions(key, updated, model.PluginKVSetOptions{Atomic: true, OldValue: raw})
 		}
@@ -138,7 +152,7 @@ func (s *Store) AppendComment(channelID string, c *Comment) error {
 }
 
 // RemoveComment deletes a comment if allow accepts it; it returns the removed comment, or nil
-// when there is no such comment.
+// when there is no such comment (then nothing is written).
 func (s *Store) RemoveComment(todoID, channelID, commentID string, allow func(*Comment) error) (*Comment, error) {
 	var removed *Comment
 	err := s.updateComments(todoID, channelID, func(r *commentRecord) error {
@@ -154,7 +168,7 @@ func (s *Store) RemoveComment(todoID, channelID, commentID string, allow func(*C
 			r.Comments = append(r.Comments[:i:i], r.Comments[i+1:]...)
 			return nil
 		}
-		return nil
+		return errUnchanged
 	})
 	return removed, err
 }
@@ -174,9 +188,10 @@ var errTodoGone = errors.New("todo gone")
 
 // syncCommentCount stores the todo's current number of comments in the channel list, read
 // inside the list update so that concurrent writers settle on the last count. It returns the
-// list as stored, or errTodoGone when the todo is no longer in it.
-func (s *Service) syncCommentCount(channelID, todoID string) (*ChannelTodos, error) {
-	list, err := s.store.UpdateChannelTodos(channelID, func(list *ChannelTodos) error {
+// list as stored (or as read, when the count was already right) and whether the count changed;
+// errTodoGone, after removing the comments, when the todo is no longer in the list.
+func (s *Service) syncCommentCount(channelID, todoID string) (*ChannelTodos, bool, error) {
+	list, err := s.store.updateChannelBookkeeping(channelID, func(list *ChannelTodos) error {
 		todo, _ := list.Find(todoID)
 		if todo == nil {
 			return errTodoGone
@@ -191,20 +206,44 @@ func (s *Service) syncCommentCount(channelID, todoID string) (*ChannelTodos, err
 		todo.CommentCount = count
 		return nil
 	})
-	if errors.Is(err, errUnchanged) {
-		return list, nil
-	}
-	if errors.Is(err, errTodoGone) {
+	switch {
+	case errors.Is(err, errUnchanged):
+		return list, false, nil
+	case errors.Is(err, errTodoGone):
 		// Deleted meanwhile: its comments go with it (the deletion may have run before this
 		// comment was stored, so it could not remove it).
 		s.dropComments(todoID)
-		return nil, err
+		return nil, false, err
+	case err != nil:
+		return nil, false, err
+	}
+	return list, true, nil
+}
+
+// afterCommentChange brings the todo's count up to date after a comment was added or deleted,
+// and tells the channel, even when the count came out the same (a comment deleted and another
+// added meanwhile): open panels reload the comments. It never fails, since the comment change
+// is stored: a count it could not update is repaired when the comments are next read. It
+// returns errTodoGone when the todo was deleted meanwhile, and then the comments are gone.
+func (s *Service) afterCommentChange(channelID, todoID string) error {
+	list, _, err := s.syncCommentCount(channelID, todoID)
+	if errors.Is(err, errTodoGone) {
+		return err
 	}
 	if err != nil {
-		return nil, err
+		s.api.LogWarn("Failed to update a comment count", "todo_id", todoID, "err", err.Error())
+		if list, err = s.store.GetChannelTodos(channelID); err != nil {
+			return nil
+		}
+		if todo, _ := list.Find(todoID); todo == nil {
+			// Deleted meanwhile, and the count update could not see it: remove the comments
+			// here, or nothing would (the todo's comments can no longer be read).
+			s.dropComments(todoID)
+			return errTodoGone
+		}
 	}
 	s.publishCommentChange(channelID, list, todoID)
-	return list, nil
+	return nil
 }
 
 // publishCommentChange tells the channel, and the assignee's "assigned to me", that the todo's
@@ -276,9 +315,17 @@ func (s *Service) Comments(userID, channelID, todoID string, p page) (*CommentPa
 		return nil, err
 	}
 	if len(comments) != todo.CommentCount {
-		// A count update that failed after its comment was stored: repair it now.
-		if _, serr := s.syncCommentCount(channelID, todoID); serr != nil && !errors.Is(serr, errTodoGone) {
+		// A count update that failed after its comment was stored: repair it now, and tell
+		// the channel if it changed. Readers repair too: the count is bookkeeping, not content.
+		fresh, changed, serr := s.syncCommentCount(channelID, todoID)
+		switch {
+		case serr != nil && !errors.Is(serr, errTodoGone):
 			s.api.LogWarn("Failed to repair a comment count", "todo_id", todoID, "err", serr.Error())
+		case changed:
+			s.publishCommentChange(channelID, fresh, todoID)
+		}
+		if serr == nil && fresh != nil {
+			list = fresh
 		}
 	}
 	v := s.newViewer(userID, channel, list)
@@ -307,7 +354,7 @@ func (s *Service) AddComment(userID, channelID, todoID string, req AddCommentReq
 	if utf8.RuneCountInString(message) > MaxCommentLength {
 		return nil, badRequest("message is too long")
 	}
-	channel, _, _, err := s.commentTodo(userID, channelID, todoID, true)
+	channel, list, _, err := s.commentTodo(userID, channelID, todoID, true)
 	if err != nil {
 		return nil, err
 	}
@@ -321,16 +368,11 @@ func (s *Service) AddComment(userID, channelID, todoID string, req AddCommentReq
 	if err = s.store.AppendComment(channelID, comment); err != nil {
 		return nil, err
 	}
-	list, err := s.syncCommentCount(channelID, todoID)
-	if errors.Is(err, errTodoGone) {
+	// From here on the comment is stored: the answer is a success (an error would make a
+	// client retry, and store it twice), unless the todo was deleted meanwhile and took the
+	// comment with it.
+	if errors.Is(s.afterCommentChange(channelID, todoID), errTodoGone) {
 		return nil, notFound("todo not found")
-	}
-	if err != nil {
-		// The comment is stored; its count is repaired when the comments are next read.
-		s.api.LogWarn("Failed to update a comment count", "todo_id", todoID, "err", err.Error())
-		if list, err = s.store.GetChannelTodos(channelID); err != nil {
-			return nil, err
-		}
 	}
 	v := s.newViewer(userID, channel, list)
 	return &CommentView{Comment: comment, CanDelete: v.canDeleteComment(comment)}, nil
@@ -356,8 +398,7 @@ func (s *Service) DeleteComment(userID, channelID, todoID, commentID string) err
 	if removed == nil {
 		return notFound("comment not found")
 	}
-	if _, err = s.syncCommentCount(channelID, todoID); err != nil && !errors.Is(err, errTodoGone) {
-		s.api.LogWarn("Failed to update a comment count", "todo_id", todoID, "err", err.Error())
-	}
+	// The comment is gone; if its todo went too, so much the better.
+	_ = s.afterCommentChange(channelID, todoID)
 	return nil
 }

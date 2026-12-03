@@ -1,4 +1,5 @@
 import {pluginId} from './manifest';
+import {MAX_PAGE_SIZE} from './types';
 import type {AssignedResponse, Comment, CommentListResponse, CreateTodoInput, Member, Todo, TodoListResponse, TodoStatus, TodoViewStatus, UpdateTodoInput, UserProfile} from './types';
 
 function sitePath(siteURL: string): string {
@@ -47,6 +48,34 @@ function apiError(body: string, status: number): ApiError {
     }
 }
 
+// readPages reads the first `limit` items of a paged list. A view's limit grows with "Show
+// more" past what one request may ask for, so a larger one is read in consecutive pages of
+// MAX_PAGE_SIZE and joined; the first answer's other fields (revision, counts) are kept. An
+// item that moved between two reads is listed once.
+async function readPages<R extends {total: number}, T extends {id: string}>(
+    limit: number,
+    read: (offset: number, size: number) => Promise<R>,
+    items: (response: R) => T[],
+    withItems: (response: R, all: T[]) => R,
+): Promise<R> {
+    const first = await read(0, Math.min(limit, MAX_PAGE_SIZE));
+    if (limit <= MAX_PAGE_SIZE) {
+        return first;
+    }
+    const all = [...items(first)];
+    const seen = new Set(all.map((item) => item.id));
+    for (let offset = MAX_PAGE_SIZE; offset < limit && offset < first.total; offset += MAX_PAGE_SIZE) {
+        const next = await read(offset, Math.min(limit - offset, MAX_PAGE_SIZE));
+        for (const item of items(next)) {
+            if (!seen.has(item.id)) {
+                seen.add(item.id);
+                all.push(item);
+            }
+        }
+    }
+    return withItems(first, all);
+}
+
 export class ApiClient {
     private readonly baseURL: string;
     private readonly coreURL: string;
@@ -87,7 +116,12 @@ export class ApiClient {
     }
 
     getTodoPage(channelId: string, status: TodoViewStatus, limit: number): Promise<TodoListResponse> {
-        return this.request(`/channels/${encodeURIComponent(channelId)}/todos?status=${status}&limit=${limit}&offset=0`);
+        return readPages(
+            limit,
+            (offset, size) => this.request<TodoListResponse>(`/channels/${encodeURIComponent(channelId)}/todos?status=${status}&limit=${size}&offset=${offset}`),
+            (response) => response.todos,
+            (response, todos) => ({...response, todos}),
+        );
     }
 
     createTodo(channelId: string, input: CreateTodoInput): Promise<Todo> {
@@ -131,12 +165,24 @@ export class ApiClient {
 
     getAssigned(reminder: boolean, limit?: number): Promise<AssignedResponse> {
         const headers = reminder ? {'X-Timezone-Offset': String(new Date().getTimezoneOffset())} : undefined;
-        const page = limit === undefined ? '' : `&limit=${limit}&offset=0`;
-        return this.request(`/assigned?reminder=${reminder}${page}`, {headers});
+        if (limit === undefined) {
+            return this.request(`/assigned?reminder=${reminder}`, {headers});
+        }
+        return readPages(
+            limit,
+            (offset, size) => this.request<AssignedResponse>(`/assigned?reminder=${reminder}&limit=${size}&offset=${offset}`, {headers}),
+            (response) => response.todos,
+            (response, todos) => ({...response, todos}),
+        );
     }
 
     getComments(channelId: string, todoId: string, limit: number): Promise<CommentListResponse> {
-        return this.request(`/channels/${encodeURIComponent(channelId)}/todos/${encodeURIComponent(todoId)}/comments?limit=${limit}&offset=0`);
+        return readPages(
+            limit,
+            (offset, size) => this.request<CommentListResponse>(`/channels/${encodeURIComponent(channelId)}/todos/${encodeURIComponent(todoId)}/comments?limit=${size}&offset=${offset}`),
+            (response) => response.comments,
+            (response, comments) => ({...response, comments}),
+        );
     }
 
     addComment(channelId: string, todoId: string, message: string): Promise<Comment> {

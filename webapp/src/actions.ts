@@ -20,7 +20,9 @@ export const channelFailed = (channelId: string, status: TodoViewStatus, error: 
 export const assignedRequested = (limit: number) => ({type: ASSIGNED_REQUESTED, limit});
 export const assignedReceived = (limit: number, response: AssignedResponse) => ({type: ASSIGNED_RECEIVED, limit, response});
 export const assignedFailed = (error: string) => ({type: ASSIGNED_FAILED, error});
-export const todoUpserted = (todo: Todo) => ({type: TODO_UPSERTED, todo});
+// created marks a todo that is new: one not in a loaded page may then be added to it. Any other
+// todo the pages do not hold is left to the refresh that follows, which knows where it goes.
+export const todoUpserted = (todo: Todo, created = false) => ({type: TODO_UPSERTED, todo, created});
 export const todoDeleted = (channelId: string, todoId: string) => ({type: TODO_DELETED, channelId, todoId});
 export const setTab = (tab: RhsTab) => ({type: SET_TAB, tab});
 export const openAddForm = (prefillMessage = '', postId = '', parentId = '') => ({type: OPEN_ADD_FORM, prefillMessage, postId, parentId});

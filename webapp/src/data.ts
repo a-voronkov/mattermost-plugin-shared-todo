@@ -75,14 +75,17 @@ export function refreshAssignedIfShown(dispatch: Dispatch<PluginAction>, client:
     return isShown(assigned) ? loadAssigned(dispatch, client, false, assigned.limit) : Promise.resolve();
 }
 
-export async function loadUsers(dispatch: Dispatch<PluginAction>, client: ApiClient, ids: string[]): Promise<void> {
+// loadUsers reports whether the users were loaded, so a caller may ask for them again later.
+export async function loadUsers(dispatch: Dispatch<PluginAction>, client: ApiClient, ids: string[]): Promise<boolean> {
     const unique = [...new Set(ids.filter(Boolean))];
     if (!unique.length) {
-        return;
+        return true;
     }
     try {
         dispatch(usersReceived(await client.getUsersByIds(unique)));
+        return true;
     } catch {
         // A missing display name is non-fatal; the UI keeps its localized fallback.
+        return false;
     }
 }

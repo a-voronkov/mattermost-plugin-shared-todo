@@ -3,6 +3,9 @@ import type React from 'react';
 export type TodoStatus = 'open' | 'in_progress' | 'blocked' | 'done' | 'cancelled';
 export type TodoViewStatus = 'active' | 'closed';
 export const PAGE_SIZE = 20;
+// MAX_PAGE_SIZE is the most one request may ask for (the server's MaxPageSize). A view's
+// limit grows past it with "Show more"; the client then reads it in several pages.
+export const MAX_PAGE_SIZE = 1000;
 
 export interface Todo {
     id: string;

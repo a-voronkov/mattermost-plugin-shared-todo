@@ -37,7 +37,6 @@ export function SidebarRight(): React.ReactElement {
     const users = useMemo<Record<string, UserProfile | undefined>>(() => ({...plugin.users, ...hostProfiles}), [hostProfiles, plugin.users]);
     const [collapsedIds, setCollapsedIds] = useState<Set<string>>(() => new Set());
     const previousChannelId = useRef(channelId);
-    const completedChannelId = useRef('');
     const requestedUserIds = useRef(new Set<string>());
 
     useEffect(() => {
@@ -58,12 +57,10 @@ export function SidebarRight(): React.ReactElement {
         if (plugin.rhsTab !== 'completed') {
             return;
         }
+        // Reload on every visit: while the tab was not shown, nothing refreshed it (another
+        // channel's events are not followed), so what it holds may be stale.
         const view = selectPluginState(store.getState()).channels[channelId]?.closed;
-        const channelChanged = completedChannelId.current !== channelId;
-        completedChannelId.current = channelId;
-        if (channelChanged || (!view?.loaded && !view?.loading && !view?.error)) {
-            void loadChannel(dispatch, client, channelId, 'closed', view?.limit ?? PAGE_SIZE);
-        }
+        void loadChannel(dispatch, client, channelId, 'closed', view?.limit ?? PAGE_SIZE);
     }, [channelId, client, dispatch, plugin.rhsTab, store]);
 
     useEffect(() => {
@@ -104,20 +101,28 @@ export function SidebarRight(): React.ReactElement {
         return [...new Set(ids.filter((id) => id && !users[id] && !requestedUserIds.current.has(id)))];
     }, [directMessageUserId, users, visibleTodos]);
     const missingKey = missingUserIds.join(',');
+    // Each user is requested once; after a failed request, the ids may be asked for again
+    // (on the next render that needs them), not in a loop.
+    const requestUsers = (ids: string[]) => {
+        ids.forEach((id) => requestedUserIds.current.add(id));
+        void loadUsers(dispatch, client, ids).then((loaded) => {
+            if (!loaded) {
+                ids.forEach((id) => requestedUserIds.current.delete(id));
+            }
+        });
+    };
+    const latestRequestUsers = useRef(requestUsers);
+    latestRequestUsers.current = requestUsers;
     useEffect(() => {
         if (missingKey) {
-            const ids = missingKey.split(',');
-            ids.forEach((id) => requestedUserIds.current.add(id));
-            void loadUsers(dispatch, client, ids);
+            latestRequestUsers.current(missingKey.split(','));
         }
-    }, [client, dispatch, missingKey]);
+    }, [missingKey]);
     const onNeedUsers = (ids: string[]) => {
         const missing = [...new Set(ids.filter((id) => id && !users[id] && !requestedUserIds.current.has(id)))];
-        if (!missing.length) {
-            return;
+        if (missing.length) {
+            requestUsers(missing);
         }
-        missing.forEach((id) => requestedUserIds.current.add(id));
-        void loadUsers(dispatch, client, missing);
     };
 
     // These run after an await: they read the store as it is then, not the render's snapshot.
@@ -130,8 +135,8 @@ export function SidebarRight(): React.ReactElement {
     };
     // Show the server's answer at once, then refetch: the change may also have completed or
     // reopened parents, which only the full list carries.
-    const applyAndRefresh = async (updated: Todo) => {
-        dispatch(todoUpserted(updated));
+    const applyAndRefresh = async (updated: Todo, created = false) => {
+        dispatch(todoUpserted(updated, created));
         await refreshAfterMutation(updated.channel_id);
     };
     // Writes that send the revision the user saw: when the todo changed meanwhile, show the
@@ -170,7 +175,7 @@ export function SidebarRight(): React.ReactElement {
     };
     const onCreate = async (input: CreateTodoInput) => {
         try {
-            await applyAndRefresh(await client.createTodo(channelId, input));
+            await applyAndRefresh(await client.createTodo(channelId, input), true);
         } catch (error) {
             throw new Error(errorText(error));
         }
@@ -262,7 +267,8 @@ export function SidebarRight(): React.ReactElement {
         (groups[todo.channel_id] ??= []).push(todo);
         return groups;
     }, {});
-    const badge = (count: number) => count > 0 && <span className='shared-todo-tab-badge'>{count}</span>;
+    // The space keeps the tab's accessible name readable ("Completed 21", not "Completed21").
+    const badge = (count: number) => count > 0 && <>{' '}<span className='shared-todo-tab-badge'>{count}</span></>;
 
     return (
         <aside className='shared-todo-sidebar'>
