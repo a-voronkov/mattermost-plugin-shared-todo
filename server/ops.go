@@ -365,6 +365,11 @@ type change struct {
 	seriesBefore  map[string]*Series
 	changedSeries []string // created or changed series, bookkeeping included
 	deletedSeries []string
+
+	// bookkeeping is set by a hook whose write only records what became of a series'
+	// occurrence (a skip): like updateChannelBookkeeping, it may grow the list past its size
+	// limit by those few bytes, since a refused skip would be refused again every minute.
+	bookkeeping bool
 }
 
 // applyHook is an extra change of a write, run inside its compare-and-set loop after the
@@ -428,7 +433,7 @@ func (s *Service) apply(actorID string, channel *model.Channel, ops []*preparedO
 	}
 
 	ch := &change{}
-	_, err := s.store.UpdateChannelTodos(channel.Id, func(list *ChannelTodos) error {
+	attempt := func(list *ChannelTodos) error {
 		// Time never goes back within a channel: a batch may have created todos a few
 		// milliseconds ahead of the clock (see nextCreateAt), and a change after it must not
 		// get an earlier time, or history would list it before the creation.
@@ -477,6 +482,10 @@ func (s *Service) apply(actorID string, channel *model.Channel, ops []*preparedO
 			return errUnchanged
 		}
 		return nil
+	}
+	_, err := s.store.updateChannelTodos(channel.Id, func(list *ChannelTodos) (bool, error) {
+		err := attempt(list)
+		return !ch.bookkeeping, err
 	})
 	if errors.Is(err, errUnchanged) {
 		ch.unchanged, err = true, nil

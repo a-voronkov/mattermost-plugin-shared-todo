@@ -49,11 +49,14 @@ describe('SidebarRight', () => {
         fireEvent.click(screen.getByRole('button', {name: 'More add options'}));
         fireEvent.click(screen.getByRole('menuitem', {name: 'Add recurring todo…'}));
         fireEvent.change(screen.getByRole('textbox', {name: 'Todo'}), {target: {value: series.message}});
-        fireEvent.click(screen.getByRole('button', {name: 'Add', exact: true}));
+        fireEvent.click(screen.getByRole('button', {name: 'Add'}));
         fireEvent.click(screen.getByRole('tab', {name: 'Assigned to me'}));
         await act(async () => { resolve(series); await Promise.resolve(); });
         expect(screen.getByRole('tab', {name: 'Assigned to me'}).getAttribute('aria-selected')).toBe('true');
         expect(screen.queryByRole('form', {name: 'Add recurring todo…'})).toBeNull();
+        fireEvent.click(screen.getByRole('tab', {name: /^Channel/}));
+        expect(screen.queryByRole('form', {name: 'Add recurring todo…'})).toBeNull();
+        expect(screen.queryByRole('textbox', {name: 'Todo'})).toBeNull();
     });
 
     it('creates a weekly series, reloads the count, runs it and links its instance back to the series', async () => {
@@ -84,8 +87,8 @@ describe('SidebarRight', () => {
         fireEvent.click(screen.getByRole('menuitem', {name: 'Add recurring todo…'}));
         fireEvent.change(screen.getByRole('textbox', {name: 'Todo'}), {target: {value: series.message}});
         fireEvent.change(screen.getByLabelText('Repeat unit'), {target: {value: 'weekly'}});
-        fireEvent.click(screen.getByRole('button', {name: 'Add', exact: true}));
-        await waitFor(() => expect(screen.queryByRole('button', {name: 'Add', exact: true})).toBeNull());
+        fireEvent.click(screen.getByRole('button', {name: 'Add'}));
+        await waitFor(() => expect(screen.queryByRole('button', {name: 'Add'})).toBeNull());
         expect(create).toHaveBeenCalledWith('channel-1', expect.objectContaining({message: series.message, schedule: expect.objectContaining({freq: 'weekly', weekdays: expect.any(Array)})}));
         fireEvent.click(screen.getByRole('button', {name: 'Hide recurring'}));
         expect(screen.getByRole('button', {name: 'Show recurring (1)'})).not.toBeNull();

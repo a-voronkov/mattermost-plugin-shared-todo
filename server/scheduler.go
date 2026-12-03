@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"net/http"
 	"runtime/debug"
 	"sort"
@@ -96,7 +97,7 @@ func (sc *Scheduler) runChannel(channelID string, now int64) {
 		sc.api.LogError("Failed to reload a channel of the series index", "channel_id", channelID, "err", err.Error())
 		return
 	}
-	if err = sc.store.SetSeriesIndex(channelID, list); err != nil {
+	if err = sc.store.SetSeriesIndex(channelID, list, now); err != nil {
 		sc.api.LogError("Failed to update the series index", "channel_id", channelID, "err", err.Error())
 	}
 }
@@ -111,57 +112,70 @@ func seriesDue(sr *Series, now int64) bool {
 // re-checked inside the write, so a series fired twice (two nodes, a retry) yields one instance.
 //
 // A write that fails for good (an apiError: the list would grow past its size limit) is done
-// again as a skip, so the series moves on instead of failing every minute. Other failures
-// (the store, a lookup) leave the series as it was, for the next tick.
+// again as a skip, which may grow the list (see change.bookkeeping), so the series moves on
+// instead of failing every minute. Other failures (the store, a lookup, a series edited during
+// every attempt) leave the series as it was, for the next tick.
 func (s *Service) fireSeries(channelID, seriesID string, now int64) error {
 	channel, err := s.channel(channelID)
 	if err != nil {
 		return err
 	}
-	list, err := s.store.GetChannelTodos(channelID)
-	if err != nil {
-		return err
-	}
-	current, _ := list.FindSeries(seriesID)
-	if current == nil || !seriesDue(current, now) {
+	botID := s.notifier.botID()
+	for attempt := 1; ; attempt++ {
+		list, err := s.store.GetChannelTodos(channelID)
+		if err != nil {
+			return err
+		}
+		current, _ := list.FindSeries(seriesID)
+		if current == nil || !seriesDue(current, now) {
+			return nil
+		}
+		var plan *instancePlan
+		reason := ""
+		if channel.DeleteAt != 0 {
+			reason = skipChannelArchived
+		} else if plan, err = s.planInstance(channel, current); err != nil {
+			return err
+		}
+		ch, err := s.apply(botID, channel, nil, fireHook(seriesID, now, plan, botID, reason))
+		if errors.Is(err, errSeriesChanged) && attempt < maxInstanceAttempts {
+			continue
+		}
+		if _, final := asAPIError(err); final && plan != nil {
+			s.api.LogError("Failed to store a recurring todo; skipping the occurrence", "channel_id", channelID, "series_id", seriesID, "err", err.Error())
+			ch, err = s.apply(botID, channel, nil, fireHook(seriesID, now, nil, botID, skipError))
+		}
+		if err != nil {
+			return err
+		}
+		s.afterApply(botID, channel, ch)
 		return nil
 	}
-	botID := s.notifier.botID()
-	var op *preparedOp
-	reason := ""
-	if channel.DeleteAt != 0 {
-		reason = skipChannelArchived
-	} else {
-		assigneeID, aerr := s.instanceAssignee(channel, current)
-		if aerr != nil {
-			return aerr
-		}
-		op = s.instanceOp(current, assigneeID, 0)
-	}
-	ch, err := s.apply(botID, channel, nil, fireHook(seriesID, now, op, botID, reason))
-	if _, final := asAPIError(err); final && op != nil {
-		s.api.LogError("Failed to store a recurring todo; skipping the occurrence", "channel_id", channelID, "series_id", seriesID, "err", err.Error())
-		ch, err = s.apply(botID, channel, nil, fireHook(seriesID, now, nil, botID, skipError))
-	}
-	if err != nil {
-		return err
-	}
-	s.afterApply(botID, channel, ch)
-	return nil
 }
 
-// fireHook is the write of fireSeries. With op nil, the occurrence is skipped for reason.
-func fireHook(seriesID string, now int64, op *preparedOp, actorID, reason string) applyHook {
+// fireHook is the write of fireSeries: it creates the instance planned outside the write from
+// the series as this attempt reads it, or skips the occurrence for reason (with plan nil and no
+// reason, for skipError). Every attempt decides again from the list it read: a reason found by
+// an attempt that lost the compare-and-set race may no longer hold.
+func fireHook(seriesID string, now int64, plan *instancePlan, actorID, reason string) applyHook {
 	return func(ch *change) error {
 		sr, _ := ch.list.FindSeries(seriesID)
 		if sr == nil || !seriesDue(sr, now) {
 			return errUnchanged
 		}
+		if plan != nil && sr.AssigneeID != plan.checkedAssignee {
+			return errSeriesChanged
+		}
+		why := reason
+		if plan == nil && why == "" {
+			why = skipError
+		}
 		rec, err := NewRecurrence(sr.Schedule)
 		if err != nil {
 			// Stored data that does not compile again: stop the series rather than retry it
 			// every minute. Editing its schedule starts it again.
-			sr.NextAt, sr.LastSkippedAt, sr.LastSkipReason = 0, sr.NextAt, skipError
+			sr.NextAt, sr.LastAt, sr.LastSkippedAt, sr.LastSkipReason = 0, sr.NextAt, sr.NextAt, skipError
+			ch.bookkeeping = true
 			return nil
 		}
 		at := time.UnixMilli(now)
@@ -177,21 +191,19 @@ func fireHook(seriesID string, now int64, op *preparedOp, actorID, reason string
 			sr.NextAt = next.UnixMilli()
 		}
 
-		if op == nil && reason == "" {
-			reason = skipError
-		}
-		if reason == "" {
+		if why == "" {
 			if prev, _ := ch.list.Find(sr.LastTodoID); prev != nil && prev.IsOpen() {
-				reason = skipPreviousActive
+				why = skipPreviousActive
 			} else if open, _ := ch.list.Counts(); open >= MaxOpenTodosPerChannel {
-				reason = skipTooManyTodos
+				why = skipTooManyTodos
 			}
 		}
-		if reason != "" {
-			sr.LastSkippedAt, sr.LastSkipReason = occurrence, reason
+		if why != "" {
+			sr.LastSkippedAt, sr.LastSkipReason = occurrence, why
+			ch.bookkeeping = true
 			return nil
 		}
-		op.occurrenceAt = occurrence
+		op := instanceOp(sr, plan, occurrence)
 		if err := ch.create(op, actorID); err != nil {
 			return err
 		}

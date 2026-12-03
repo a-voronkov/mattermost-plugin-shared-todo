@@ -4,7 +4,7 @@ import type {Dispatch} from 'redux';
 
 import {assignedFailed, channelFailed, closeAddForm, closeRecurringForm, dismissError, openAddForm, openRecurringForm, setTab, showRecurring, todoDeleted, todoUpserted, type PluginAction} from '../actions';
 import {ApiClient, ApiError} from '../client';
-import {loadAssigned, loadChannel, loadRecurring, loadUsers, refreshAssignedIfShown, refreshChannelIfShown} from '../data';
+import {loadAssigned, loadChannel, loadRecurring, loadUsers, refreshAssignedIfShown, refreshChannelIfShown, refreshRecurringIfShown} from '../data';
 import {getTranslator} from '../i18n';
 import {selectCurrentChannelId, selectCurrentUser, selectPluginState, selectSiteURL} from '../selectors';
 import {buildTodoTree, type TodoTreeNode} from '../tree';
@@ -197,8 +197,9 @@ export function SidebarRight(): React.ReactElement {
             throw new Error(errorText(error));
         }
     };
+    // A hidden section is not loaded: it loads when shown, and index.tsx only refreshes shown ones.
     const refreshSeries = async (changedChannelId: string) => {
-        await Promise.all([loadRecurring(dispatch, client, changedChannelId), refreshAfterMutation(changedChannelId)]);
+        await Promise.all([refreshRecurringIfShown(dispatch, client, store.getState(), changedChannelId), refreshAfterMutation(changedChannelId)]);
     };
     const writeSeries = async (series: Series, write: () => Promise<unknown>) => {
         try {
@@ -212,7 +213,8 @@ export function SidebarRight(): React.ReactElement {
         }
     };
     const onSaveSeries = async (input: RecurringFormInput) => {
-        const id = plugin.recurringForm.seriesId;
+        const form = plugin.recurringForm;
+        const id = form.seriesId;
         try {
             let saved: Series;
             if (id) {
@@ -226,7 +228,19 @@ export function SidebarRight(): React.ReactElement {
                     auto_complete: input.auto_complete, schedule: input.schedule,
                 });
             }
+            // Refreshes a shown section; one shown just below loads itself (one request, not two).
             await refreshSeries(channelId);
+            // The saved form is closed here, not by the form: if the user switched tabs meanwhile
+            // it is unmounted, and would come back as an empty form inviting a duplicate. Only
+            // this form (one opened since is a new state object), and the saved series is shown
+            // only if the user is still on the channel tab: a save must not navigate them away.
+            const after = selectPluginState(store.getState());
+            if (after.recurringForm === form) {
+                if (after.rhsTab === 'channel') {
+                    dispatch(showRecurring(channelId, true, saved.id));
+                }
+                dispatch(closeRecurringForm());
+            }
             return saved;
         } catch (error) {
             if (error instanceof ApiError && error.code === 'revision_mismatch') {
@@ -357,7 +371,7 @@ export function SidebarRight(): React.ReactElement {
                     <>
                         {renderError(activeView?.error ?? '', 'active')}
                         {plugin.recurringForm.open && list?.can_write && (!plugin.recurringForm.seriesId || editingSeries) && (
-                            <RecurringForm key={`${channelId}:${plugin.recurringForm.seriesId}`} channelId={channelId} siteURL={siteURL} currentUser={currentUser} locale={locale} users={users} series={editingSeries} t={t} onSubmit={onSaveSeries} onSaved={(saved) => dispatch(showRecurring(channelId, true, saved.id))} onClose={() => dispatch(closeRecurringForm())}/>
+                            <RecurringForm key={`${channelId}:${plugin.recurringForm.seriesId}`} channelId={channelId} siteURL={siteURL} currentUser={currentUser} locale={locale} users={users} series={editingSeries} t={t} onSubmit={onSaveSeries} onClose={() => dispatch(closeRecurringForm())}/>
                         )}
                         {plugin.addForm.open && list?.can_write && (
                             <AddTodoForm

@@ -220,13 +220,26 @@ func (v *seriesViewer) view(sr *Series) *SeriesView {
 	return view
 }
 
-// timezoneOf is the user's Mattermost time zone, "" if unknown.
-func (s *Service) timezoneOf(userID string) string {
+// timezoneOf is the user's Mattermost time zone, "" if they have none. A failed lookup is an
+// error: taking it for "none" would store the series in UTC, hours off for good.
+func (s *Service) timezoneOf(userID string) (string, error) {
 	user, appErr := s.api.GetUser(userID)
 	if appErr != nil {
-		return ""
+		if appErr.StatusCode == http.StatusNotFound {
+			return "", nil
+		}
+		return "", errors.Wrap(appErr, "failed to load the user's time zone")
 	}
-	return user.GetPreferredTimezone()
+	return user.GetPreferredTimezone(), nil
+}
+
+// defaultTimezone is the time zone a schedule without one takes: the user's. It looks the user
+// up only when the schedule needs it.
+func (s *Service) defaultTimezone(schedule Schedule, userID string) (string, error) {
+	if schedule.Timezone != "" {
+		return "", nil
+	}
+	return s.timezoneOf(userID)
 }
 
 // nextOccurrence is the first occurrence of the normalized schedule after now (ms), 0 if none.
@@ -264,7 +277,7 @@ func (s *Service) seriesWrite(userID string, channel *model.Channel, lowerTo int
 // channel's members. The change is stored: failures are logged, and the scheduler's hourly
 // re-read repairs the index.
 func (s *Service) afterSeriesChange(channel *model.Channel, ch *change) {
-	if err := s.store.SetSeriesIndex(channel.Id, ch.list); err != nil {
+	if err := s.store.SetSeriesIndex(channel.Id, ch.list, s.now()); err != nil {
 		s.api.LogError("Failed to update the series index", "channel_id", channel.Id, "err", err.Error())
 	}
 	s.api.PublishWebSocketEvent(WSEventRecurringChanged, map[string]any{
@@ -374,7 +387,11 @@ func (s *Service) CreateSeries(userID, channelID string, req CreateSeriesRequest
 		creatorID, createdVia = req.CreatorID, userID
 	}
 	now := s.now()
-	schedule, err := NormalizeSchedule(req.Schedule, s.timezoneOf(creatorID), time.UnixMilli(now))
+	defaultTZ, err := s.defaultTimezone(req.Schedule, creatorID)
+	if err != nil {
+		return nil, err
+	}
+	schedule, err := NormalizeSchedule(req.Schedule, defaultTZ, time.UnixMilli(now))
 	if err != nil {
 		return nil, err
 	}
@@ -500,10 +517,16 @@ func (s *Service) SetSeriesPaused(userID, channelID, seriesID string, paused boo
 	now := s.now()
 	var lowerTo int64
 	if !paused {
-		// Only a hint for the index (see seriesWrite); the hook computes the stored value.
-		if list, lerr := s.store.GetChannelTodos(channelID); lerr == nil {
-			if sr, _ := list.FindSeries(seriesID); sr != nil {
-				lowerTo, _ = nextOccurrence(sr.Schedule, now)
+		// Only a hint for the index (see seriesWrite); the hook computes the stored value. A
+		// failure is not ignored: resuming without lowering the index could leave the series
+		// unseen by the scheduler.
+		list, lerr := s.store.GetChannelTodos(channelID)
+		if lerr != nil {
+			return nil, lerr
+		}
+		if sr, _ := list.FindSeries(seriesID); sr != nil {
+			if lowerTo, err = nextOccurrence(sr.Schedule, now); err != nil {
+				return nil, err
 			}
 		}
 	}
@@ -557,13 +580,41 @@ func (s *Service) DeleteSeries(userID, channelID, seriesID string, expectedRevis
 	return err
 }
 
-// instanceOp prepares the creation of an instance of the series: its template, with the
-// assignee given (the caller has checked they may still be assigned todos).
-func (s *Service) instanceOp(sr *Series, assigneeID string, occurrenceAt int64) *preparedOp {
-	autoComplete := sr.AutoComplete
-	op := &preparedOp{
+// maxInstanceAttempts is how many times fireSeries and RunSeries plan an instance again when
+// its series' assignee was changed while they were writing it.
+const maxInstanceAttempts = 3
+
+// errSeriesChanged is returned by the write of an instance whose series' assignee is no longer
+// the one checked when the instance was planned.
+var errSeriesChanged = errors.New("the recurring todo was changed while its todo was being created")
+
+// instancePlan is what creating an instance needs from outside its write. Checking the
+// assignee asks the server, which a compare-and-set attempt must not do; everything else is
+// taken from the series as the attempt reads it (see instanceOp), so an edit of the template
+// that lands meanwhile is never lost, and one of the assignee makes the write start over.
+type instancePlan struct {
+	newID           string
+	checkedAssignee string // the series' assignee when it was checked
+	assigneeID      string // who the instance goes to: checkedAssignee, or nobody (see instanceAssignee)
+}
+
+// planInstance plans an instance of the series as read now.
+func (s *Service) planInstance(channel *model.Channel, sr *Series) (*instancePlan, error) {
+	assigneeID, err := s.instanceAssignee(channel, sr)
+	if err != nil {
+		return nil, err
+	}
+	return &instancePlan{newID: s.newID(), checkedAssignee: sr.AssigneeID, assigneeID: assigneeID}, nil
+}
+
+// instanceOp prepares the creation of an instance from the series' template as the write reads
+// it, with the planned id and assignee: the caller has checked that sr.AssigneeID is still
+// plan.checkedAssignee.
+func instanceOp(sr *Series, plan *instancePlan, occurrenceAt int64) *preparedOp {
+	assigneeID, autoComplete := plan.assigneeID, sr.AutoComplete
+	return &preparedOp{
 		Operation:    &Operation{Op: opCreate, AssigneeID: &assigneeID, AutoComplete: &autoComplete},
-		newID:        s.newID(),
+		newID:        plan.newID,
 		status:       StatusOpen,
 		message:      sr.Message,
 		description:  sr.Description,
@@ -572,7 +623,6 @@ func (s *Service) instanceOp(sr *Series, assigneeID string, occurrenceAt int64) 
 		seriesID:     sr.ID,
 		occurrenceAt: occurrenceAt,
 	}
-	return op
 }
 
 // instanceAssignee is the assignee an instance gets: the template's, or nobody if they can no
@@ -601,37 +651,51 @@ func (s *Service) RunSeries(userID, channelID, seriesID string) (*TodoView, erro
 	if err != nil {
 		return nil, err
 	}
-	list, err := s.store.GetChannelTodos(channelID)
+	var plan *instancePlan
+	var ch *change
+	for attempt := 1; ; attempt++ {
+		list, lerr := s.store.GetChannelTodos(channelID)
+		if lerr != nil {
+			return nil, lerr
+		}
+		current, _ := list.FindSeries(seriesID)
+		if current == nil {
+			return nil, notFound("recurring todo not found")
+		}
+		if plan, err = s.planInstance(channel, current); err != nil {
+			return nil, err
+		}
+		occurrenceAt := s.now()
+		ch, err = s.seriesWrite(userID, channel, 0, func(ch *change) error {
+			sr, ferr := findSeries(ch, seriesID, nil)
+			if ferr != nil {
+				return ferr
+			}
+			if sr.AssigneeID != plan.checkedAssignee {
+				return errSeriesChanged
+			}
+			if prev, _ := ch.list.Find(sr.LastTodoID); prev != nil && prev.IsOpen() {
+				return conflictAbout(codePreviousActive, "the previous todo of this recurring todo is still open", prev)
+			}
+			if err := ch.create(instanceOp(sr, plan, occurrenceAt), userID); err != nil {
+				return err
+			}
+			sr.LastTodoID = plan.newID
+			return nil
+		})
+		if !errors.Is(err, errSeriesChanged) {
+			break
+		}
+		if attempt == maxInstanceAttempts {
+			e := newAPIError(http.StatusConflict, "the recurring todo is being changed; try again")
+			e.Code = codeRevisionMismatch
+			return nil, e
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
-	current, _ := list.FindSeries(seriesID)
-	if current == nil {
-		return nil, notFound("recurring todo not found")
-	}
-	assigneeID, err := s.instanceAssignee(channel, current)
-	if err != nil {
-		return nil, err
-	}
-	op := s.instanceOp(current, assigneeID, s.now())
-	ch, err := s.seriesWrite(userID, channel, 0, func(ch *change) error {
-		sr, ferr := findSeries(ch, seriesID, nil)
-		if ferr != nil {
-			return ferr
-		}
-		if prev, _ := ch.list.Find(sr.LastTodoID); prev != nil && prev.IsOpen() {
-			return conflictAbout(codePreviousActive, "the previous todo of this recurring todo is still open", prev)
-		}
-		if err := ch.create(op, userID); err != nil {
-			return err
-		}
-		sr.LastTodoID = op.newID
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	todo, _ := ch.list.Find(op.newID)
+	todo, _ := ch.list.Find(plan.newID)
 	if todo == nil {
 		return nil, errors.New("the created todo is missing from the stored list")
 	}
@@ -670,7 +734,11 @@ func (s *Service) PreviewSchedule(userID string, schedule Schedule, count int) (
 		return nil, badRequest(`"count" must be a number from 1 to 10`)
 	}
 	now := s.now()
-	normalized, err := NormalizeSchedule(schedule, s.timezoneOf(userID), time.UnixMilli(now))
+	defaultTZ, err := s.defaultTimezone(schedule, userID)
+	if err != nil {
+		return nil, err
+	}
+	normalized, err := NormalizeSchedule(schedule, defaultTZ, time.UnixMilli(now))
 	if err != nil {
 		return nil, err
 	}

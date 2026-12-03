@@ -53,10 +53,23 @@ function RecurringItem({series, highlighted, highlightVersion, ...props}: Omit<P
             menu.menuRef.current?.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus();
         }
     }, [confirming, menu.open, menu.menuRef]);
+    // The menu item that ran an action unmounts and the ⋮ button is disabled while it runs, so
+    // keyboard focus falls to the page: give it back to the button once it is enabled again,
+    // unless the user has moved on to something else meanwhile.
+    const restoreFocus = useRef(false);
+    useEffect(() => {
+        if (!busy && restoreFocus.current) {
+            restoreFocus.current = false;
+            if (!document.activeElement || document.activeElement === document.body) {
+                menu.buttonRef.current?.focus();
+            }
+        }
+    }, [busy, menu.buttonRef]);
     const run = async (write: () => Promise<void>) => {
         if (inFlight.current) {
             return;
         }
+        restoreFocus.current = true;
         inFlight.current = true;
         setBusy(true);
         setError('');

@@ -201,12 +201,14 @@ Todos of a channel form trees through `parent_id`:
   process-local repair queue to lose on restart. Until the affected user loads that channel,
   a missing ref can still be absent from "Assigned to me" and the daily summary.
 - The channel's recurring series are in the same value, `"series": [Series…]`, at most 100.
-- `rec_idx` — JSON `{"rev": n, "channels": {"<channel id>": {"next_at": ms, "rev": n}}}`, the
-  scheduler's hint: the earliest `next_at` per channel, from the channel list revision `rev`. A
-  write that may make a series due earlier first lowers the entry (never raises it); after every
-  write of a channel's series the entry is set from the stored list, unless it already describes
-  a newer revision. An entry too early costs one read; once an hour the scheduler re-reads every
-  indexed channel, repairing an entry left late by a request that died midway.
+- `rec_idx` — JSON `{"rev": n, "channels": {"<channel id>": {"next_at": ms, "rev": n, "idle_since": ms}}}`,
+  the scheduler's hint: the earliest `next_at` per channel, from the channel list revision `rev`.
+  A write that may make a series due earlier first lowers the entry (never raises it); after
+  every write of a channel's series the entry is set from the stored list, unless it already
+  describes a newer revision. A channel with nothing due keeps an idle entry (`next_at` 0) for a
+  day before it is removed, so a stale writer can never remove a channel another write is about
+  to give a series. An entry too early costs one read; once an hour the scheduler re-reads every
+  indexed channel, repairing an entry left late by a request that died midway or a failed set.
 - `cmt_<todoID>` — JSON `{"channel_id", "comments": [Comment…]}`, oldest first, at most 500
   comments and 2 MiB.
   Kept apart from `ch_<channelID>` so that the list, read and written whole by every change,

@@ -143,7 +143,50 @@ describe('RecurringForm', () => {
         rerender(<RecurringForm {...props} series={{...series, revision: 4}} onSubmit={onSubmit}/>);
         fireEvent.click(screen.getByRole('button', {name: 'Save'}));
         await act(async () => { await Promise.resolve(); });
-        expect(onSubmit).toHaveBeenCalledWith({message: series.message, description: '', assignee_id: '', auto_complete: false, expected_revision: 3});
+        expect(onSubmit).toHaveBeenCalledWith({description: '', expected_revision: 3});
+    });
+
+    it('sends only the changed fields, never an unchanged assignee who may have left', async () => {
+        const onSubmit = jest.fn().mockResolvedValue(undefined);
+        render(<RecurringForm {...props} series={{...series, assignee_id: 'gone', auto_complete: true}} onSubmit={onSubmit}/>);
+        fireEvent.change(screen.getByRole('textbox', {name: 'Todo'}), {target: {value: 'Fixed typo'}});
+        fireEvent.click(screen.getByRole('button', {name: 'Save'}));
+        await act(async () => { await Promise.resolve(); });
+        expect(onSubmit).toHaveBeenCalledWith({message: 'Fixed typo', expected_revision: 3});
+    });
+
+    it('closes an unchanged edit without a request', async () => {
+        const onSubmit = jest.fn().mockResolvedValue(undefined);
+        const onClose = jest.fn();
+        render(<RecurringForm {...props} series={series} onSubmit={onSubmit} onClose={onClose}/>);
+        fireEvent.click(screen.getByRole('button', {name: 'Save'}));
+        await act(async () => { await Promise.resolve(); });
+        expect(onSubmit).not.toHaveBeenCalled();
+        expect(onClose).toHaveBeenCalledTimes(1);
+    });
+
+    it('adds a time on Enter instead of submitting the form without it', async () => {
+        const onSubmit = jest.fn().mockResolvedValue(undefined);
+        render(<RecurringForm {...props} onSubmit={onSubmit}/>);
+        fireEvent.change(screen.getByRole('textbox', {name: 'Todo'}), {target: {value: 'Task'}});
+        const input = screen.getByLabelText('Time to add');
+        fireEvent.change(input, {target: {value: '13:30'}});
+        fireEvent.keyDown(input, {key: 'Enter'});
+        expect(screen.getByRole('button', {name: 'Remove time 13:30'})).not.toBeNull();
+        expect(onSubmit).not.toHaveBeenCalled();
+    });
+
+    it('keeps the last valid interval while the field is cleared or not a whole number', async () => {
+        render(<RecurringForm {...props}/>);
+        const interval = screen.getByLabelText('Repeat every') as HTMLInputElement;
+        fireEvent.change(interval, {target: {value: '3'}});
+        fireEvent.change(interval, {target: {value: ''}});
+        expect(interval.value).toBe('');
+        fireEvent.change(interval, {target: {value: '1.5'}});
+        await tick();
+        expect(ApiClient.prototype.previewSchedule).toHaveBeenLastCalledWith(expect.objectContaining({interval: 3}));
+        fireEvent.blur(interval);
+        expect(interval.value).toBe('3');
     });
 
     it('omits a schedule when weekday toggles are reverted in a different order', async () => {
@@ -153,26 +196,29 @@ describe('RecurringForm', () => {
         const monday = screen.getByRole('button', {name: 'Mo'});
         fireEvent.click(monday);
         fireEvent.click(monday);
+        fireEvent.change(screen.getByRole('textbox', {name: 'Description'}), {target: {value: 'Changed'}});
         fireEvent.click(screen.getByRole('button', {name: 'Save'}));
         await act(async () => { await Promise.resolve(); });
-        expect(onSubmit.mock.calls[0]?.[0].schedule).toBeUndefined();
+        expect(onSubmit).toHaveBeenCalledWith({description: 'Changed', expected_revision: 3});
     });
 
     it('omits a monthly schedule when date toggles are reverted in a different order', async () => {
         const monthly: typeof series = {...series, schedule: {...schedule, freq: 'monthly', month_days: [1, 15, -1]}};
         const onSubmit = jest.fn().mockResolvedValue(undefined);
         render(<RecurringForm {...props} series={monthly} onSubmit={onSubmit}/>);
-        const first = screen.getByRole('button', {name: 'Day 1', exact: true});
+        const first = screen.getByRole('button', {name: 'Day 1'});
         fireEvent.click(first);
         fireEvent.click(first);
+        fireEvent.change(screen.getByRole('textbox', {name: 'Description'}), {target: {value: 'Changed'}});
         fireEvent.click(screen.getByRole('button', {name: 'Save'}));
         await act(async () => { await Promise.resolve(); });
-        expect(onSubmit.mock.calls[0]?.[0].schedule).toBeUndefined();
+        expect(onSubmit).toHaveBeenCalledWith({description: 'Changed', expected_revision: 3});
     });
 
     it('keeps a stale draft open with a localized revision conflict', async () => {
         const onSubmit = jest.fn().mockRejectedValue(new ApiError('Conflict', 409, 'revision_mismatch'));
         render(<RecurringForm {...props} series={series} onSubmit={onSubmit}/>);
+        fireEvent.change(screen.getByRole('textbox', {name: 'Description'}), {target: {value: 'Changed'}});
         fireEvent.click(screen.getByRole('button', {name: 'Save'}));
         await act(async () => { await Promise.resolve(); });
         expect(screen.getByRole('alert').textContent).toContain('Close and reopen');

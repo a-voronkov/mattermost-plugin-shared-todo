@@ -130,17 +130,25 @@ them as they are (their `series_id` then names a series that no longer exists).
   `too_many_series`). Creating an instance and advancing its series is then **one**
   compare-and-set write: an occurrence can never produce two instances, whichever node or retry
   runs it. Old values without `series` need no migration.
-- `rec_idx` — JSON `{"rev": n, "channels": {"<channel id>": {"next_at": ms, "rev": channel rev}}}`,
+- `rec_idx` — JSON `{"rev": n, "channels": {"<channel id>": {"next_at": ms, "rev": channel rev, "idle_since": ms}}}`,
   the earliest `next_at` of the channel's series. It is a hint for the scheduler, never the truth:
   - before a write that may make a series due earlier (create, edit, resume), the entry is
-    **lowered** to the new `next_at` (never raised), so the scheduler never sleeps past it;
+    **lowered** to the new `next_at` (never raised; an idle entry is idle no more), so the
+    scheduler never sleeps past it;
   - after every write of a channel's series (by a request or the scheduler), the entry is **set**
-    from the stored list — earliest `next_at` of the series, or removed when none has one — but
-    only if the list's revision is newer than the entry's `rev`; so a slow writer can never
-    overwrite a newer state with an older one;
+    from the stored list — earliest `next_at` of the series — unless the entry already describes
+    a newer revision of the list, so a slow writer can never overwrite a newer state with an
+    older one;
+  - when nothing is due the entry is not removed but marked **idle** (`next_at` 0,
+    `idle_since`), and removed only by a set after a day idle. A writer that read the list
+    before another one lowered the entry could otherwise remove the channel the other is about
+    to give a series, and if the other's own set then failed, nothing would ever read the
+    channel again. Removal and lowering are decided in the same compare-and-set of `rec_idx`,
+    and no write of a series lasts a day;
   - an entry that is too early costs one wasted read; the scheduler then corrects it.
-  - Once an hour the scheduler re-reads every channel in the index and resets its entry, which
-    repairs an entry left too late by a crash between the two steps above.
+  - Once an hour the scheduler re-reads every channel in the index (idle ones included) and
+    resets its entry, which repairs an entry left too late by a crash or a failed set: an
+    occurrence is then at most an hour late, and created by the catch-up rule.
 
 ## 2. Scheduler
 
@@ -163,10 +171,14 @@ them as they are (their `series_id` then names a series that no longer exists).
      revisions, pruning, side effects): message, description, `auto_complete` from the template;
      `creator_id`/`created_via` from the series; `series_id`, `occurrence_at`; status `open`. The
      assignee is the template's, unless they can no longer be assigned todos in the channel (left
-     it, deactivated): then the instance is unassigned and a warning is logged.
+     it, deactivated): then the instance is unassigned and a warning is logged. The template is
+     read inside the write, so an edit that lands meanwhile is in the instance; the assignee is
+     checked before it (a server call), and the write starts over, at most three times, when
+     the series' assignee changed in between. Every retry of the write decides steps 1-4 again.
   5. A write that fails for good (the list would exceed 4 MiB) is retried as a skip with reason
-     `error`, so the series moves on instead of failing every minute; a transient failure (store
-     contention, KV error) leaves the series as it was for the next tick.
+     `error`, so the series moves on instead of failing every minute; a skip only records the
+     occurrence, so like a comment count it may grow a list already at its limit. A transient
+     failure (store contention, KV error) leaves the series as it was for the next tick.
 - The actor of an instance's creation (history, `updated_by`) is the plugin's bot. The assignee
   gets a DM of its own kind, sent even when the assignee is the series' creator (it is the
   reminder that the time has come): "Recurring todo for you in ~channel: > message".

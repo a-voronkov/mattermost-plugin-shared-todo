@@ -16,8 +16,8 @@ interface Props {
     users: Record<string, UserProfile | undefined>;
     series?: Series;
     t: Translator;
-    onSubmit: (input: RecurringFormInput) => Promise<Series | void>;
-    onSaved?: (series: Series) => void;
+    // Saves the form; the caller also closes it, which the form cannot do once unmounted.
+    onSubmit: (input: RecurringFormInput) => Promise<unknown>;
     onClose: () => void;
 }
 
@@ -62,7 +62,7 @@ function defaultSchedule(user?: UserProfile): Schedule {
     return {freq: 'daily', interval: 1, times: ['09:00'], timezone, start: `${part('year')}-${part('month')}-${part('day')}`};
 }
 
-export function RecurringForm({channelId, siteURL, currentUser, locale, users, series, t, onSubmit, onSaved, onClose}: Props): React.ReactElement {
+export function RecurringForm({channelId, siteURL, currentUser, locale, users, series, t, onSubmit, onClose}: Props): React.ReactElement {
     // Keep the revision and schedule the editor opened, even if a WebSocket refresh arrives.
     const [baseline] = useState(series);
     const [message, setMessage] = useState(series?.message ?? '');
@@ -70,6 +70,7 @@ export function RecurringForm({channelId, siteURL, currentUser, locale, users, s
     const [assigneeId, setAssigneeId] = useState(series?.assignee_id ?? '');
     const [autoComplete, setAutoComplete] = useState(Boolean(series?.auto_complete));
     const [schedule, setSchedule] = useState<Schedule>(() => series?.schedule ?? defaultSchedule(currentUser));
+    const [intervalDraft, setIntervalDraft] = useState(() => String(series?.schedule.interval ?? 1));
     const [time, setTime] = useState('');
     const [pickerOpen, setPickerOpen] = useState(false);
     const [preview, setPreview] = useState<SchedulePreview>();
@@ -121,19 +122,38 @@ export function RecurringForm({channelId, siteURL, currentUser, locale, users, s
             setError(t('requiredMessage'));
             return;
         }
+        // An edit sends only what changed: the server checks every field it is sent again, so
+        // resending an assignee who has since left the channel would refuse an unrelated fix.
+        const fields: RecurringFormInput = {message: message.trim(), description: description.trim(), assignee_id: assigneeId, auto_complete: autoComplete};
+        const input: RecurringFormInput = baseline ? {} : {...fields, schedule};
+        if (baseline) {
+            if (fields.message !== baseline.message) {
+                input.message = fields.message;
+            }
+            if (fields.description !== (baseline.description ?? '')) {
+                input.description = fields.description;
+            }
+            if (assigneeId !== (baseline.assignee_id ?? '')) {
+                input.assignee_id = assigneeId;
+            }
+            if (autoComplete !== Boolean(baseline.auto_complete)) {
+                input.auto_complete = autoComplete;
+            }
+            if (!sameSchedule(schedule, baseline.schedule)) {
+                input.schedule = schedule;
+            }
+            if (Object.keys(input).length === 0) {
+                onClose();
+                return;
+            }
+            input.expected_revision = baseline.revision;
+        }
         inFlight.current = true;
         setBusy(true);
         setError('');
         try {
-            const saved = await onSubmit({
-                message: message.trim(), description: description.trim(), assignee_id: assigneeId, auto_complete: autoComplete,
-                ...(!baseline || !sameSchedule(schedule, baseline.schedule) ? {schedule} : {}),
-                ...(baseline ? {expected_revision: baseline.revision} : {}),
-            });
+            await onSubmit(input);
             if (mounted.current) {
-                if (saved) {
-                    onSaved?.(saved);
-                }
                 onClose();
             }
         } catch (reason) {
@@ -186,7 +206,24 @@ export function RecurringForm({channelId, siteURL, currentUser, locale, users, s
                 </div>
                 <label className='shared-todo-auto-option'><input type='checkbox' checked={autoComplete} onChange={(event) => setAutoComplete(event.target.checked)}/>{t('autoComplete')}</label>
                 <div className='shared-todo-recurring-form__repeat'>
-                    <label>{t('repeatEvery')}<input type='number' min={1} max={99} value={schedule.interval} onChange={(event) => setSchedule({...schedule, interval: Number(event.target.value)})}/></label>
+                    <label>{t('repeatEvery')}<input
+                        type='number'
+                        min={1}
+                        max={99}
+                        step={1}
+                        value={intervalDraft}
+                        onChange={(event) => {
+                            // The draft may be empty or partial while typing; the schedule only
+                            // takes a whole number the server accepts.
+                            const value = event.target.value;
+                            setIntervalDraft(value);
+                            const interval = Number(value);
+                            if (value !== '' && Number.isInteger(interval) && interval >= 1 && interval <= 99) {
+                                setSchedule((previous) => ({...previous, interval}));
+                            }
+                        }}
+                        onBlur={() => setIntervalDraft(String(schedule.interval))}
+                    /></label>
                     <select aria-label={t('frequency')} value={schedule.freq} onChange={(event) => changeFreq(event.target.value as Freq)}>
                         <option value='daily'>{t('day')}</option><option value='weekly'>{t('week')}</option><option value='monthly'>{t('month')}</option>
                     </select>
@@ -221,7 +258,19 @@ export function RecurringForm({channelId, siteURL, currentUser, locale, users, s
                 )}
                 <div className='shared-todo-recurring-form__times' role='group' aria-label={t('times')}>
                     {schedule.times.map((value) => <span key={value} className='shared-todo-recurring-form__time'>{value}<button type='button' aria-label={t('removeTime', {time: value})} onClick={() => setSchedule({...schedule, times: schedule.times.filter((item) => item !== value)})}>×</button></span>)}
-                    <input type='time' aria-label={t('timeToAdd')} value={time} onChange={(event) => setTime(event.target.value)}/>
+                    <input
+                        type='time'
+                        aria-label={t('timeToAdd')}
+                        value={time}
+                        onChange={(event) => setTime(event.target.value)}
+                        onKeyDown={(event) => {
+                            // Enter adds the time; it must not submit the form without it.
+                            if (event.key === 'Enter') {
+                                event.preventDefault();
+                                addTime();
+                            }
+                        }}
+                    />
                     <button type='button' aria-label={t('addTime')} disabled={!time || schedule.times.length >= 24 || schedule.times.includes(time)} onClick={addTime}>+ {t('addTime')}</button>
                 </div>
                 <label>{t('timezone')}<input value={schedule.timezone} onChange={(event) => setSchedule({...schedule, timezone: event.target.value})}/></label>

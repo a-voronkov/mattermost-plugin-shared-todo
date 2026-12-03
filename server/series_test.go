@@ -174,7 +174,8 @@ func TestSeriesUpdatePauseResumeDelete(t *testing.T) {
 	assert.True(t, paused.Paused)
 	assert.Zero(t, paused.NextAt)
 	assert.Empty(t, paused.Next)
-	assert.NotContains(t, f.index(t), f.town.Id, "nothing is due in the channel")
+	assert.Zero(t, f.index(t)[f.town.Id].NextAt, "nothing is due in the channel")
+	assert.NotZero(t, f.index(t)[f.town.Id].IdleSince, "kept, idle")
 	again, err := f.svc.SetSeriesPaused(f.bob.Id, f.town.Id, created.ID, true)
 	require.NoError(t, err)
 	assert.Equal(t, paused.Revision, again.Revision)
@@ -192,7 +193,7 @@ func TestSeriesUpdatePauseResumeDelete(t *testing.T) {
 	require.NoError(t, f.svc.DeleteSeries(f.alice.Id, f.town.Id, created.ID, resumed.Revision))
 	_, err = f.svc.GetSeries(f.alice.Id, f.town.Id, created.ID)
 	assert.Equal(t, http.StatusNotFound, statusOf(t, err))
-	assert.NotContains(t, f.index(t), f.town.Id)
+	assert.Zero(t, f.index(t)[f.town.Id].NextAt, "idle until the scheduler removes it")
 	last := f.api.eventsNamed(WSEventRecurringChanged)
 	assert.Equal(t, created.ID, last[len(last)-1].Payload["deleted_ids"])
 
