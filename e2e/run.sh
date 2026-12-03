@@ -108,7 +108,9 @@ done
 echo "plugin running"
 
 bundle_path="$(field "$(api "$admin" GET /api/v4/plugins/webapp)" "(j.find(p => p.id === '$plugin_id') || {}).webapp?.bundle_path")"
-curl -fsS "$url$bundle_path" | grep -q registerPlugin || fail "webapp bundle not served at $bundle_path"
+# The manifest says /static/<id>/<file>; the web app loads it from /static/plugins/<id>/<file>.
+bundle_url="$url/static/plugins/${bundle_path#/static/}"
+curl -fsS "$bundle_url" | grep -q registerPlugin || fail "webapp bundle not served at $bundle_url"
 api "$admin" GET /api/v4/users/username/shared-todo > /dev/null # the plugin's bot exists
 
 # --- the plugin's API ---
