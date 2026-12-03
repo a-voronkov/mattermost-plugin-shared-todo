@@ -10,6 +10,6 @@ describe('getTranslator', () => {
     it('uses English for other and missing locales', () => {
         expect(getTranslator('en-US')('channel')).toBe('Channel');
         expect(getTranslator(undefined)('channel')).toBe('Channel');
-        expect(getTranslator('en-US')('showCompleted', {count: 2})).toBe('Show closed (2)');
+        expect(getTranslator('en-US')('commentsCount', {count: 2})).toBe('Comments: 2');
     });
 });

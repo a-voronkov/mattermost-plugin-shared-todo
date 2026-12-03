@@ -39,6 +39,7 @@ const handlers = {
 describe('TodoItem', () => {
     beforeEach(() => {
         jest.clearAllMocks();
+        globalThis.fetch = jest.fn().mockResolvedValue({ok: true, status: 200, text: async () => JSON.stringify({comments: [], total: 0})}) as unknown as typeof fetch;
     });
 
     it('renders an open todo and hides delete without can_delete', () => {
@@ -56,6 +57,145 @@ describe('TodoItem', () => {
         expect(screen.getByText(/Completed by @maria/)).not.toBeNull();
         expect(screen.getByRole('button', {name: 'Done'})).not.toBeNull();
         expect(container.querySelector('.shared-todo-item--done')).not.toBeNull();
+        expect(screen.getByText(/Created by @alex/)).not.toBeNull();
+    });
+
+    it('renders the status chip inside the title row', () => {
+        const {container} = render(<TodoItem todo={openTodo} canWrite={true} siteURL='' locale='en' users={users} t={getTranslator('en')} {...handlers}/>);
+        expect(container.querySelector('.shared-todo-item__title-row > .shared-todo-status-wrap')).not.toBeNull();
+    });
+
+    it('shows creator attribution through a bot and appends completion attribution', () => {
+        const via: UserProfile = {id: 'bot-1', username: 'todo-bot', first_name: '', last_name: '', nickname: '', is_bot: true};
+        const done = {...openTodo, created_via: via.id, status: 'done' as const, completed_at: Date.UTC(2024, 0, 3), completed_by: 'finisher'};
+        render(<TodoItem todo={done} canWrite={true} siteURL='' locale='en' users={{...users, [via.id]: via}} t={getTranslator('en')} {...handlers}/>);
+
+        expect(screen.getByText(/Created by @alex via @todo-bot/)).not.toBeNull();
+        expect(screen.getByText(/Completed by @maria/)).not.toBeNull();
+    });
+
+    it('hides a zero comment counter and opens comments from a non-interactive item click', async () => {
+        const fetchMock = jest.fn().mockResolvedValue({
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({comments: [{id: 'comment-1', todo_id: openTodo.id, user_id: 'creator', message: 'First note', create_at: 10, can_delete: false}], total: 1}),
+        });
+        globalThis.fetch = fetchMock as unknown as typeof fetch;
+        const {container} = render(<TodoItem todo={openTodo} canWrite={true} siteURL='' locale='en' users={users} t={getTranslator('en')} {...handlers}/>);
+
+        expect(screen.queryByRole('button', {name: /comments/})).toBeNull();
+        fireEvent.click(container.querySelector('.shared-todo-item__message') as HTMLElement);
+
+        await waitFor(() => expect(screen.getByText('First note')).not.toBeNull());
+        expect(fetchMock).toHaveBeenCalledWith(expect.stringContaining('/comments?limit=20&offset=0'), expect.any(Object));
+    });
+
+    it('shows the comment counter and ignores clicks on links and buttons', () => {
+        const fetchMock = jest.fn().mockResolvedValue({ok: true, status: 200, text: async () => JSON.stringify({comments: [], total: 0})});
+        globalThis.fetch = fetchMock as unknown as typeof fetch;
+        const todo = {...openTodo, comment_count: 3, post_permalink: 'https://example.test/post'};
+        render(<TodoItem todo={todo} canWrite={true} siteURL='' locale='en' users={users} t={getTranslator('en')} {...handlers}/>);
+
+        expect(screen.getByRole('button', {name: 'Comments: 3'})).not.toBeNull();
+        fireEvent.click(screen.getByRole('link', {name: 'Open original post'}));
+        fireEvent.click(screen.getByRole('button', {name: 'Planned'}));
+        expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it('opens the add-comment form from the menu, focuses it, and submits with Enter', async () => {
+        const fetchMock = jest.fn().mockImplementation((_url: string, options?: RequestInit) => Promise.resolve({
+            ok: true,
+            status: options?.method === 'POST' ? 201 : 200,
+            text: async () => options?.method === 'POST' ? JSON.stringify({id: 'comment-1', todo_id: openTodo.id, user_id: 'creator', message: 'A note', create_at: 10, can_delete: true}) : JSON.stringify({comments: [], total: 0}),
+        }));
+        globalThis.fetch = fetchMock as unknown as typeof fetch;
+        render(<TodoItem todo={openTodo} canWrite={true} siteURL='' locale='en' users={users} t={getTranslator('en')} {...handlers}/>);
+
+        fireEvent.click(screen.getByRole('button', {name: 'Todo actions'}));
+        fireEvent.click(screen.getByRole('menuitem', {name: 'Add comment'}));
+        const textarea = screen.getByRole('textbox', {name: 'Comment'});
+        await waitFor(() => expect(document.activeElement).toBe(textarea));
+        fireEvent.change(textarea, {target: {value: ' A note '}});
+        fireEvent.keyDown(textarea, {key: 'Enter'});
+
+        await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(expect.stringContaining('/comments'), expect.objectContaining({method: 'POST', body: '{"message":"A note"}'})));
+    });
+
+    it('keeps the comment box focused while sending, for the next comment', async () => {
+        let resolvePost: (value: unknown) => void = () => undefined;
+        const fetchMock = jest.fn().mockImplementation((_url: string, options?: RequestInit) => (options?.method === 'POST' ?
+            new Promise((resolve) => { resolvePost = resolve; }) :
+            Promise.resolve({ok: true, status: 200, text: async () => JSON.stringify({comments: [], total: 0})})));
+        globalThis.fetch = fetchMock as unknown as typeof fetch;
+        render(<TodoItem todo={openTodo} canWrite={true} siteURL='' locale='en' users={users} t={getTranslator('en')} {...handlers}/>);
+
+        fireEvent.click(screen.getByRole('button', {name: 'Todo actions'}));
+        fireEvent.click(screen.getByRole('menuitem', {name: 'Add comment'}));
+        const textarea = screen.getByRole('textbox', {name: 'Comment'}) as HTMLTextAreaElement;
+        await waitFor(() => expect(document.activeElement).toBe(textarea));
+        fireEvent.change(textarea, {target: {value: 'First'}});
+        fireEvent.keyDown(textarea, {key: 'Enter'});
+
+        await waitFor(() => expect(textarea.readOnly).toBe(true));
+        expect(textarea.disabled).toBe(false);
+        resolvePost({ok: true, status: 201, text: async () => JSON.stringify({id: 'c1', todo_id: openTodo.id, user_id: 'creator', message: 'First', create_at: 1})});
+        await waitFor(() => expect(textarea.readOnly).toBe(false));
+        expect(textarea.value).toBe('');
+        expect(document.activeElement).toBe(textarea);
+    });
+
+    it('shows a failed comment load in the comments, not as an empty list', async () => {
+        globalThis.fetch = jest.fn().mockResolvedValue({ok: false, status: 500, text: async () => JSON.stringify({error: 'storage is down'})}) as unknown as typeof fetch;
+        const onError = jest.fn();
+        render(<TodoItem todo={{...openTodo, comment_count: 2}} canWrite={true} siteURL='' locale='en' users={users} t={getTranslator('en')} {...handlers} onError={onError}/>);
+        fireEvent.click(screen.getByRole('button', {name: 'Comments: 2'}));
+
+        await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('storage is down'));
+        expect(screen.queryByText('No comments yet')).toBeNull();
+        expect(onError).not.toHaveBeenCalled();
+    });
+
+    it('confirms deletion and can load earlier comments', async () => {
+        const comments = Array.from({length: 20}, (_, index) => ({id: `comment-${index}`, todo_id: openTodo.id, user_id: 'creator', message: `Note ${index}`, create_at: index, can_delete: index === 0}));
+        const fetchMock = jest.fn().mockImplementation((_url: string, options?: RequestInit) => Promise.resolve({
+            ok: true,
+            status: options?.method === 'DELETE' ? 204 : 200,
+            text: async () => options?.method === 'DELETE' ? '' : JSON.stringify({comments, total: 21}),
+        }));
+        globalThis.fetch = fetchMock as unknown as typeof fetch;
+        render(<TodoItem todo={{...openTodo, comment_count: 21}} canWrite={true} siteURL='' locale='en' users={users} t={getTranslator('en')} {...handlers}/>);
+        fireEvent.click(screen.getByRole('button', {name: 'Comments: 21'}));
+
+        await waitFor(() => expect(screen.getByRole('button', {name: 'Show earlier comments'})).not.toBeNull());
+        fireEvent.click(screen.getByRole('button', {name: 'Show earlier comments'}));
+        await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(expect.stringContaining('limit=40'), expect.any(Object)));
+        fireEvent.click(screen.getByRole('button', {name: 'Delete'}));
+        expect(screen.getByText('Delete this comment?')).not.toBeNull();
+        fireEvent.click(screen.getByRole('button', {name: 'Yes, delete'}));
+        await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(expect.stringContaining('/comments/comment-0'), expect.objectContaining({method: 'DELETE'})));
+    });
+
+    it('reloads the comments when a delete fails, as the comment may be gone already', async () => {
+        const comment = {id: 'comment-0', todo_id: openTodo.id, user_id: 'creator', message: 'Note', create_at: 1, can_delete: true};
+        let listed = [comment];
+        const fetchMock = jest.fn().mockImplementation((_url: string, options?: RequestInit) => {
+            if (options?.method === 'DELETE') {
+                listed = [];
+                return Promise.resolve({ok: false, status: 404, text: async () => JSON.stringify({error: 'comment not found'})});
+            }
+            return Promise.resolve({ok: true, status: 200, text: async () => JSON.stringify({comments: listed, total: listed.length})});
+        });
+        globalThis.fetch = fetchMock as unknown as typeof fetch;
+        const onError = jest.fn();
+        render(<TodoItem todo={{...openTodo, comment_count: 1}} canWrite={true} siteURL='' locale='en' users={users} t={getTranslator('en')} {...handlers} onError={onError}/>);
+        fireEvent.click(screen.getByRole('button', {name: 'Comments: 1'}));
+        await waitFor(() => expect(screen.getByText('Note')).not.toBeNull());
+
+        fireEvent.click(screen.getByRole('button', {name: 'Delete'}));
+        fireEvent.click(screen.getByRole('button', {name: 'Yes, delete'}));
+
+        await waitFor(() => expect(screen.queryByText('Note')).toBeNull());
+        expect(onError).toHaveBeenCalledWith('comment not found');
     });
 
     it('opens the status list and supports keyboard selection', () => {
@@ -175,7 +315,7 @@ describe('TodoItem', () => {
         fireEvent.click(screen.getByRole('menuitem', {name: 'Edit'}));
 
         expect(screen.queryByRole('button', {name: 'Planned'})).toBeNull();
-        expect(screen.getByText('Planned')).not.toBeNull();
+        expect(screen.queryByText('Planned')).toBeNull();
         expect(screen.queryByRole('listbox', {name: 'Status'})).toBeNull();
     });
 

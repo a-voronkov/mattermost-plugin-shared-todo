@@ -193,7 +193,7 @@ func TestHTTPRoutes(t *testing.T) {
 
 	rec = do(f.alice, http.MethodGet, "/api/v1/assigned", "")
 	require.Equal(t, http.StatusOK, rec.Code)
-	assert.JSONEq(t, `{"todos":[]}`, rec.Body.String())
+	assert.JSONEq(t, `{"todos":[],"total":0}`, rec.Body.String())
 
 	assert.Equal(t, http.StatusNoContent, do(f.alice, http.MethodDelete, todoPath, "").Code)
 	assert.Equal(t, http.StatusNotFound, do(f.alice, http.MethodGet, "/api/v1/nope", "").Code)

@@ -3,7 +3,8 @@ import type {Dispatch} from 'redux';
 import {assignedFailed, assignedReceived, assignedRequested, channelFailed, channelReceived, channelRequested, usersReceived, type PluginAction} from './actions';
 import {ApiClient} from './client';
 import {selectPluginState} from './selectors';
-import type {RootState} from './types';
+import {PAGE_SIZE} from './types';
+import type {RootState, TodoViewStatus} from './types';
 
 const errorText = (error: unknown): string => error instanceof Error ? error.message : String(error);
 
@@ -12,21 +13,22 @@ const errorText = (error: unknown): string => error instanceof Error ? error.mes
 const latestChannelRequest = new Map<string, number>();
 let channelRequestSeq = 0;
 
-export async function loadChannel(dispatch: Dispatch<PluginAction>, client: ApiClient, channelId: string, includeDone: boolean): Promise<void> {
+export async function loadChannel(dispatch: Dispatch<PluginAction>, client: ApiClient, channelId: string, status: TodoViewStatus, limit = PAGE_SIZE): Promise<void> {
     if (!channelId) {
         return;
     }
+    const key = `${channelId}:${status}`;
     const seq = ++channelRequestSeq;
-    latestChannelRequest.set(channelId, seq);
-    dispatch(channelRequested(channelId));
+    latestChannelRequest.set(key, seq);
+    dispatch(channelRequested(channelId, status, limit));
     try {
-        const response = await client.getTodos(channelId, includeDone);
-        if (latestChannelRequest.get(channelId) === seq) {
-            dispatch(channelReceived(response));
+        const response = await client.getTodoPage(channelId, status, limit);
+        if (latestChannelRequest.get(key) === seq) {
+            dispatch(channelReceived(status, limit, response));
         }
     } catch (error) {
-        if (latestChannelRequest.get(channelId) === seq) {
-            dispatch(channelFailed(channelId, errorText(error)));
+        if (latestChannelRequest.get(key) === seq) {
+            dispatch(channelFailed(channelId, status, errorText(error)));
         }
     }
 }
@@ -34,13 +36,13 @@ export async function loadChannel(dispatch: Dispatch<PluginAction>, client: ApiC
 // Same ordering for the "assigned to me" list: only the newest request's answer is applied.
 let latestAssignedRequest = 0;
 
-export async function loadAssigned(dispatch: Dispatch<PluginAction>, client: ApiClient, reminder: boolean): Promise<void> {
+export async function loadAssigned(dispatch: Dispatch<PluginAction>, client: ApiClient, reminder: boolean, limit = PAGE_SIZE): Promise<void> {
     const seq = ++latestAssignedRequest;
-    dispatch(assignedRequested());
+    dispatch(assignedRequested(limit));
     try {
-        const response = await client.getAssigned(reminder);
+        const response = await client.getAssigned(reminder, limit);
         if (seq === latestAssignedRequest) {
-            dispatch(assignedReceived(response));
+            dispatch(assignedReceived(limit, response));
         }
     } catch (error) {
         if (seq === latestAssignedRequest) {
@@ -54,25 +56,36 @@ export async function loadAssigned(dispatch: Dispatch<PluginAction>, client: Api
 // request supersedes it.
 const isShown = (view: {loaded: boolean; loading: boolean} | undefined): boolean => Boolean(view && (view.loaded || view.loading));
 
-// The refresh helpers read the store when called, never a snapshot taken before an await, so
-// a preference changed meanwhile (e.g. Show closed) is the one used.
+// The refresh helpers read the store when called, never a snapshot taken before an await.
 export function refreshChannelIfShown(dispatch: Dispatch<PluginAction>, client: ApiClient, root: RootState, channelId: string): Promise<void> {
     const plugin = selectPluginState(root);
-    return isShown(plugin.channels[channelId]) ? loadChannel(dispatch, client, channelId, plugin.showCompleted) : Promise.resolve();
+    const list = plugin.channels[channelId];
+    const requests: Array<Promise<void>> = [];
+    if (list && isShown(list.active)) {
+        requests.push(loadChannel(dispatch, client, channelId, 'active', list.active.limit));
+    }
+    if (list && isShown(list.closed)) {
+        requests.push(loadChannel(dispatch, client, channelId, 'closed', list.closed.limit));
+    }
+    return Promise.all(requests).then(() => undefined);
 }
 
 export function refreshAssignedIfShown(dispatch: Dispatch<PluginAction>, client: ApiClient, root: RootState): Promise<void> {
-    return isShown(selectPluginState(root).assigned) ? loadAssigned(dispatch, client, false) : Promise.resolve();
+    const assigned = selectPluginState(root).assigned;
+    return isShown(assigned) ? loadAssigned(dispatch, client, false, assigned.limit) : Promise.resolve();
 }
 
-export async function loadUsers(dispatch: Dispatch<PluginAction>, client: ApiClient, ids: string[]): Promise<void> {
+// loadUsers reports whether the users were loaded, so a caller may ask for them again later.
+export async function loadUsers(dispatch: Dispatch<PluginAction>, client: ApiClient, ids: string[]): Promise<boolean> {
     const unique = [...new Set(ids.filter(Boolean))];
     if (!unique.length) {
-        return;
+        return true;
     }
     try {
         dispatch(usersReceived(await client.getUsersByIds(unique)));
+        return true;
     } catch {
         // A missing display name is non-fatal; the UI keeps its localized fallback.
+        return false;
     }
 }

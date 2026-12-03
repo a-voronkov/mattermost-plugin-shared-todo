@@ -3,6 +3,7 @@ import {fireEvent, render, screen, waitFor} from '@testing-library/react';
 import {Provider} from 'react-redux';
 import {createStore} from 'redux';
 
+import {assignedReceived} from '../actions';
 import {pluginStateKey} from '../manifest';
 import {initialState, reducer} from '../reducer';
 import type {Channel, RootState, UserProfile} from '../types';
@@ -28,7 +29,7 @@ function makeStore(channel: Channel, profiles: Record<string, UserProfile> = {'u
 }
 
 function emptyList(channelId: string) {
-    return {ok: true, status: 200, text: async () => JSON.stringify({channel_id: channelId, revision: 1, todos: [], open_count: 0, done_count: 0, can_write: true})};
+    return {ok: true, status: 200, text: async () => JSON.stringify({channel_id: channelId, revision: 1, todos: [], open_count: 0, done_count: 0, can_write: true, total: 0})};
 }
 
 describe('SidebarRight', () => {
@@ -46,6 +47,7 @@ describe('SidebarRight', () => {
                 open_count: 1,
                 done_count: 0,
                 can_write: true,
+                total: 1,
             }),
         }) as unknown as typeof fetch;
         const store = makeStore({id: 'channel-1', display_name: 'Town Square', name: 'town-square', type: 'O', team_id: 'team-1'});
@@ -55,6 +57,10 @@ describe('SidebarRight', () => {
         expect(screen.getByText('Town Square')).not.toBeNull();
         await waitFor(() => expect(screen.getByText('Channel task')).not.toBeNull());
         expect(screen.getByRole('button', {name: 'Add todo'})).not.toBeNull();
+        expect(screen.getAllByRole('tab')).toHaveLength(3);
+        expect(screen.getByRole('tab', {name: 'Channel 1'})).not.toBeNull();
+        expect(document.querySelectorAll('.shared-todo-tab-badge')).toHaveLength(1);
+        expect(screen.queryByText('Show closed (0)')).toBeNull();
     });
 
     it('shows a direct message peer username instead of the raw channel name', () => {
@@ -69,6 +75,16 @@ describe('SidebarRight', () => {
 
         expect(screen.getByText('@maria')).not.toBeNull();
         expect(screen.queryByText('user-1__user-2')).toBeNull();
+    });
+
+    it('shows the assigned total in its tab badge', () => {
+        globalThis.fetch = jest.fn().mockResolvedValue(emptyList('channel-1')) as unknown as typeof fetch;
+        const store = makeStore({id: 'channel-1', display_name: 'Town Square', name: 'town-square', type: 'O', team_id: 'team-1'});
+        store.dispatch(assignedReceived(20, {todos: [], total: 5}));
+
+        render(<Provider store={store}><SidebarRight/></Provider>);
+
+        expect(screen.getByRole('tab', {name: 'Assigned to me 5'})).not.toBeNull();
     });
 
     it('loads a missing direct message peer before showing the subtitle', async () => {
@@ -196,5 +212,45 @@ describe('SidebarRight', () => {
         await waitFor(() => expect(screen.getByText('Current server version')).not.toBeNull());
         await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('This todo was changed meanwhile; showing the current version'));
         expect(listRequests).toBe(2);
+    });
+
+    it('loads the completed tab and raises its page limit when showing more', async () => {
+        const closedTodos = Array.from({length: 20}, (_, index) => ({
+            id: `closed-${index}`,
+            channel_id: 'channel-1',
+            message: `Closed task ${index}`,
+            creator_id: 'user-1',
+            status: 'done',
+            revision: 1,
+            create_at: index + 1,
+            update_at: index + 1,
+            completed_at: index + 2,
+            completed_by: 'user-1',
+            can_delete: false,
+            subtask_count: 0,
+            subtask_done_count: 0,
+        }));
+        const fetchMock = jest.fn().mockImplementation((url: string) => {
+            if (url.includes('status=closed')) {
+                return Promise.resolve({
+                    ok: true,
+                    status: 200,
+                    text: async () => JSON.stringify({channel_id: 'channel-1', revision: 2, todos: closedTodos, open_count: 0, done_count: 21, can_write: true, total: 21}),
+                });
+            }
+            return Promise.resolve(emptyList('channel-1'));
+        });
+        globalThis.fetch = fetchMock as unknown as typeof fetch;
+        const store = makeStore({id: 'channel-1', display_name: 'Town Square', name: 'town-square', type: 'O', team_id: 'team-1'});
+
+        render(<Provider store={store}><SidebarRight/></Provider>);
+        fireEvent.click(screen.getByRole('tab', {name: /Completed/}));
+
+        await waitFor(() => expect(screen.getByText('Closed task 0')).not.toBeNull());
+        expect(fetchMock).toHaveBeenCalledWith(expect.stringContaining('status=closed&limit=20&offset=0'), expect.any(Object));
+        expect(screen.getByRole('tab', {name: 'Completed 21'})).not.toBeNull();
+        fireEvent.click(screen.getByRole('button', {name: 'Show more'}));
+        await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(expect.stringContaining('status=closed&limit=40&offset=0'), expect.any(Object)));
+        expect(screen.queryByText(/Show closed/)).toBeNull();
     });
 });

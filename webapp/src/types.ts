@@ -1,6 +1,11 @@
 import type React from 'react';
 
 export type TodoStatus = 'open' | 'in_progress' | 'blocked' | 'done' | 'cancelled';
+export type TodoViewStatus = 'active' | 'closed';
+export const PAGE_SIZE = 20;
+// MAX_PAGE_SIZE is the most one request may ask for (the server's MaxPageSize). A view's
+// limit grows past it with "Show more"; the client then reads it in several pages.
+export const MAX_PAGE_SIZE = 1000;
 
 export interface Todo {
     id: string;
@@ -12,6 +17,7 @@ export interface Todo {
     post_permalink?: string;
     reply_to_thread?: boolean;
     creator_id: string;
+    created_via?: string;
     assignee_id?: string;
     status: TodoStatus;
     revision: number;
@@ -28,6 +34,8 @@ export interface Todo {
     can_delete: boolean;
     subtask_count: number;
     subtask_done_count: number;
+    comment_count?: number;
+    parent_message?: string;
 }
 
 export interface AssignedTodo extends Todo {
@@ -45,9 +53,22 @@ export interface TodoListResponse {
     open_count: number;
     done_count: number;
     can_write: boolean;
+    total: number;
 }
 
-export interface AssignedResponse {todos: AssignedTodo[]}
+export interface AssignedResponse {todos: AssignedTodo[]; total: number}
+
+export interface Comment {
+    id: string;
+    todo_id: string;
+    user_id: string;
+    created_via?: string;
+    message: string;
+    create_at: number;
+    can_delete: boolean;
+}
+
+export interface CommentListResponse {comments: Comment[]; total: number}
 
 export interface UserProfile {
     id: string;
@@ -83,20 +104,35 @@ export interface HostState {
     };
 }
 
-export interface ChannelListState extends TodoListResponse {
+export interface TodoViewState {
+    todos: Todo[];
+    total: number;
+    limit: number;
     loading: boolean;
     error: string;
     loaded: boolean;
+}
+
+export interface ChannelListState {
+    channel_id: string;
+    revision: number;
+    open_count: number;
+    done_count: number;
+    can_write: boolean;
+    active: TodoViewState;
+    closed: TodoViewState;
 }
 
 export interface AssignedListState {
     todos: AssignedTodo[];
+    total: number;
+    limit: number;
     loading: boolean;
     error: string;
     loaded: boolean;
 }
 
-export type RhsTab = 'channel' | 'assigned';
+export type RhsTab = 'channel' | 'assigned' | 'completed';
 
 export interface AddFormState {
     open: boolean;
@@ -110,7 +146,6 @@ export interface PluginState {
     assigned: AssignedListState;
     rhsTab: RhsTab;
     addForm: AddFormState;
-    showCompleted: boolean;
     users: Record<string, UserProfile | undefined>;
 }
 

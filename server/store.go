@@ -88,6 +88,18 @@ func (s *Store) getChannelTodos(channelID string) (*ChannelTodos, []byte, error)
 // and must not have side effects outside the list. If fn returns an error nothing is stored,
 // and the list fn last worked on is returned with it.
 func (s *Store) UpdateChannelTodos(channelID string, fn func(*ChannelTodos) error) (*ChannelTodos, error) {
+	return s.updateChannelTodos(channelID, fn, true)
+}
+
+// updateChannelBookkeeping is UpdateChannelTodos for an update that only changes counters (a
+// todo's comment_count): it may grow a list past maxChannelListBytes by those few bytes. The
+// limit keeps todos from being added; refusing a count would leave it wrong for good, since
+// every retry would be refused the same way.
+func (s *Store) updateChannelBookkeeping(channelID string, fn func(*ChannelTodos) error) (*ChannelTodos, error) {
+	return s.updateChannelTodos(channelID, fn, false)
+}
+
+func (s *Store) updateChannelTodos(channelID string, fn func(*ChannelTodos) error, limitGrowth bool) (*ChannelTodos, error) {
 	for i := 0; i < storeRetries; i++ {
 		contentionPause(i)
 		list, raw, err := s.getChannelTodos(channelID)
@@ -102,7 +114,7 @@ func (s *Store) UpdateChannelTodos(channelID string, fn func(*ChannelTodos) erro
 		if err != nil {
 			return nil, errors.Wrap(err, "failed to encode channel todos")
 		}
-		if len(updated) > maxChannelListBytes && len(updated) > len(raw) {
+		if limitGrowth && len(updated) > maxChannelListBytes && len(updated) > len(raw) {
 			return nil, conflict("the todo list of this channel is too large; delete some todos first")
 		}
 		ok, appErr := s.api.KVCompareAndSet(channelKey(channelID), raw, updated)

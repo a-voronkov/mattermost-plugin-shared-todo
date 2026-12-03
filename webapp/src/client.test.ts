@@ -83,4 +83,57 @@ describe('ApiClient', () => {
             expect.objectContaining({method: 'POST', body: '{"parent_id":"parent-1"}'}),
         );
     });
+
+    it('requests paginated channel and assigned views', async () => {
+        const fetchMock = jest.fn().mockResolvedValue({ok: true, status: 200, text: async () => '{"todos":[],"total":0}'});
+        globalThis.fetch = fetchMock as unknown as typeof fetch;
+        const client = new ApiClient('');
+
+        await client.getTodoPage('channel/1', 'closed', 40);
+        await client.getAssigned(false, 20);
+
+        expect(fetchMock).toHaveBeenNthCalledWith(1,
+            '/plugins/com.github.a-voronkov.shared-todo/api/v1/channels/channel%2F1/todos?status=closed&limit=40&offset=0',
+            expect.any(Object),
+        );
+        expect(fetchMock).toHaveBeenNthCalledWith(2,
+            '/plugins/com.github.a-voronkov.shared-todo/api/v1/assigned?reminder=false&limit=20&offset=0',
+            expect.any(Object),
+        );
+    });
+
+    it('reads a limit past the per-request cap in consecutive pages', async () => {
+        const todo = (id: string) => ({id, channel_id: 'channel-1', message: id, creator_id: 'u', status: 'done', revision: 1});
+        const fetchMock = jest.fn().mockImplementation((url: string) => {
+            const offset = Number(new URL(url, 'https://x.test').searchParams.get('offset'));
+            // The second page repeats the last item of the first: it moved between the reads.
+            const todos = offset === 0 ? [todo('a'), todo('b')] : [todo('b'), todo('c')];
+            return Promise.resolve({ok: true, status: 200, text: async () => JSON.stringify({channel_id: 'channel-1', revision: 7, todos, total: 1500})});
+        });
+        globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+        const response = await new ApiClient('').getTodoPage('channel-1', 'closed', 1020);
+
+        const base = '/plugins/com.github.a-voronkov.shared-todo/api/v1/channels/channel-1/todos?status=closed';
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+        expect(fetchMock).toHaveBeenNthCalledWith(1, `${base}&limit=1000&offset=0`, expect.any(Object));
+        expect(fetchMock).toHaveBeenNthCalledWith(2, `${base}&limit=20&offset=1000`, expect.any(Object));
+        expect(response.todos.map((item) => item.id)).toEqual(['a', 'b', 'c']);
+        expect(response.revision).toBe(7);
+    });
+
+    it('requests, adds, and deletes comments with encoded ids', async () => {
+        const fetchMock = jest.fn().mockResolvedValue({ok: true, status: 200, text: async () => '{"comments":[],"total":0}'});
+        globalThis.fetch = fetchMock as unknown as typeof fetch;
+        const client = new ApiClient('');
+
+        await client.getComments('channel/1', 'todo/1', 20);
+        await client.addComment('channel/1', 'todo/1', 'Looks good');
+        await client.deleteComment('channel/1', 'todo/1', 'comment/1');
+
+        const base = '/plugins/com.github.a-voronkov.shared-todo/api/v1/channels/channel%2F1/todos/todo%2F1/comments';
+        expect(fetchMock).toHaveBeenNthCalledWith(1, `${base}?limit=20&offset=0`, expect.any(Object));
+        expect(fetchMock).toHaveBeenNthCalledWith(2, base, expect.objectContaining({method: 'POST', body: '{"message":"Looks good"}'}));
+        expect(fetchMock).toHaveBeenNthCalledWith(3, `${base}/comment%2F1`, expect.objectContaining({method: 'DELETE'}));
+    });
 });

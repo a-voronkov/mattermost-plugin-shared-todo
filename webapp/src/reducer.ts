@@ -8,7 +8,6 @@ import {
     CLOSE_ADD_FORM,
     DISMISS_ERROR,
     OPEN_ADD_FORM,
-    SET_SHOW_COMPLETED,
     SET_TAB,
     TODO_DELETED,
     TODO_UPSERTED,
@@ -16,49 +15,62 @@ import {
     type PluginAction,
 } from './actions';
 import {isActive, isClosed} from './status';
-import type {ChannelListState, PluginState, Todo} from './types';
-
-export const SHOW_COMPLETED_KEY = 'shared-todo:show-completed';
-
-function storedShowCompleted(): boolean {
-    try {
-        return typeof localStorage !== 'undefined' && localStorage.getItem(SHOW_COMPLETED_KEY) === 'true';
-    } catch {
-        return false;
-    }
-}
+import {PAGE_SIZE} from './types';
+import type {ChannelListState, PluginState, Todo, TodoViewState} from './types';
 
 export const initialState: PluginState = {
     channels: {},
-    assigned: {todos: [], loading: false, error: '', loaded: false},
+    assigned: {todos: [], total: 0, limit: PAGE_SIZE, loading: false, error: '', loaded: false},
     rhsTab: 'channel',
     addForm: {open: false, prefillMessage: '', post_id: '', parent_id: ''},
-    showCompleted: storedShowCompleted(),
     users: {},
 };
 
-const emptyChannel = (channelId: string): ChannelListState => ({
-    channel_id: channelId,
-    revision: 0,
+const emptyView = (): TodoViewState => ({
     todos: [],
-    open_count: 0,
-    done_count: 0,
-    can_write: false,
+    total: 0,
+    limit: PAGE_SIZE,
     loading: false,
     error: '',
     loaded: false,
 });
 
-function upsertTodo(list: ChannelListState, todo: Todo, includeDone: boolean): ChannelListState {
-    const previous = list.todos.find((item) => item.id === todo.id);
+const emptyChannel = (channelId: string): ChannelListState => ({
+    channel_id: channelId,
+    revision: 0,
+    open_count: 0,
+    done_count: 0,
+    can_write: false,
+    active: emptyView(),
+    closed: emptyView(),
+});
+
+function updateView(view: TodoViewState, todo: Todo, keep: boolean, totalDelta: number): TodoViewState {
+    const without = view.todos.filter((item) => item.id !== todo.id);
+    const todos = keep ? [todo, ...without] : without;
+    return {...view, todos, total: Math.max(0, view.total + totalDelta)};
+}
+
+function upsertTodo(list: ChannelListState, todo: Todo, created: boolean): ChannelListState {
+    const previous = list.active.todos.find((item) => item.id === todo.id) ?? list.closed.todos.find((item) => item.id === todo.id);
+    if (!previous && !created) {
+        // Paged out: its old state, and so how the counts change, is unknown here.
+        return list;
+    }
+    const hadActive = Boolean(previous && isActive(previous));
+    const willBeActive = isActive(todo);
+    const previousWasActiveRoot = Boolean(hadActive && (!previous?.parent_id || !list.active.todos.some((item) => item.id === previous?.parent_id)));
+    const willBeActiveRoot = Boolean(willBeActive && (!todo.parent_id || !list.active.todos.some((item) => item.id === todo.parent_id && item.id !== todo.id)));
+    const activeTotalDelta = (willBeActiveRoot ? 1 : 0) - (previousWasActiveRoot ? 1 : 0);
+    const hadClosed = Boolean(previous && isClosed(previous));
+    const willBeClosed = isClosed(todo);
+    const closedTotalDelta = (willBeClosed ? 1 : 0) - (hadClosed ? 1 : 0);
     const openDelta = (isActive(todo) ? 1 : 0) - (previous && isActive(previous) ? 1 : 0);
     const doneDelta = (isClosed(todo) ? 1 : 0) - (previous && isClosed(previous) ? 1 : 0);
-    const without = list.todos.filter((item) => item.id !== todo.id);
-    const shouldKeep = isActive(todo) || includeDone;
-    const todos = shouldKeep ? [todo, ...without] : without;
     return {
         ...list,
-        todos,
+        active: updateView(list.active, todo, willBeActive, activeTotalDelta),
+        closed: updateView(list.closed, todo, willBeClosed, closedTotalDelta),
         open_count: Math.max(0, list.open_count + openDelta),
         done_count: Math.max(0, list.done_count + doneDelta),
     };
@@ -68,62 +80,96 @@ export function reducer(state: PluginState = initialState, action: PluginAction)
     switch (action.type) {
     case CHANNEL_REQUESTED: {
         const list = state.channels[action.channelId] ?? emptyChannel(action.channelId);
-        return {...state, channels: {...state.channels, [action.channelId]: {...list, loading: true, error: ''}}};
+        const view = list[action.status];
+        return {...state, channels: {...state.channels, [action.channelId]: {...list, [action.status]: {...view, limit: action.limit, loading: true, error: ''}}}};
     }
-    case CHANNEL_RECEIVED:
+    case CHANNEL_RECEIVED: {
+        const list = state.channels[action.response.channel_id] ?? emptyChannel(action.response.channel_id);
+        // The two views load separately: an answer older than the other view's keeps the
+        // channel's counts that answer brought.
+        const shared = action.response.revision >= list.revision ? {
+            revision: action.response.revision,
+            open_count: action.response.open_count,
+            done_count: action.response.done_count,
+            can_write: action.response.can_write,
+        } : {};
         return {
             ...state,
             channels: {
                 ...state.channels,
-                [action.response.channel_id]: {...action.response, loading: false, error: '', loaded: true},
+                [action.response.channel_id]: {
+                    ...list,
+                    channel_id: action.response.channel_id,
+                    ...shared,
+                    [action.status]: {
+                        todos: action.response.todos,
+                        total: action.response.total,
+                        limit: action.limit,
+                        loading: false,
+                        error: '',
+                        loaded: true,
+                    },
+                },
             },
         };
+    }
     case CHANNEL_FAILED: {
         const list = state.channels[action.channelId] ?? emptyChannel(action.channelId);
-        return {...state, channels: {...state.channels, [action.channelId]: {...list, loading: false, error: action.error}}};
+        return {...state, channels: {...state.channels, [action.channelId]: {...list, [action.status]: {...list[action.status], loading: false, error: action.error}}}};
     }
     case ASSIGNED_REQUESTED:
-        return {...state, assigned: {...state.assigned, loading: true, error: ''}};
+        return {...state, assigned: {...state.assigned, limit: action.limit, loading: true, error: ''}};
     case ASSIGNED_RECEIVED:
-        return {...state, assigned: {todos: action.response.todos, loading: false, error: '', loaded: true}};
+        return {...state, assigned: {todos: action.response.todos, total: action.response.total, limit: action.limit, loading: false, error: '', loaded: true}};
     case ASSIGNED_FAILED:
         return {...state, assigned: {...state.assigned, loading: false, error: action.error}};
     case TODO_UPSERTED: {
         const list = state.channels[action.todo.channel_id];
-        const channels = list ? {...state.channels, [action.todo.channel_id]: upsertTodo(list, action.todo, action.includeDone)} : state.channels;
+        const channels = list ? {...state.channels, [action.todo.channel_id]: upsertTodo(list, action.todo, action.created)} : state.channels;
+        const hadAssigned = state.assigned.todos.some((todo) => todo.id === action.todo.id);
         const assignedTodos = state.assigned.todos.map((todo) => todo.id === action.todo.id ? {...todo, ...action.todo} : todo)
             .filter(isActive);
-        return {...state, channels, assigned: {...state.assigned, todos: assignedTodos}};
+        const assignedTotal = hadAssigned && !isActive(action.todo) ? Math.max(0, state.assigned.total - 1) : state.assigned.total;
+        return {...state, channels, assigned: {...state.assigned, todos: assignedTodos, total: assignedTotal}};
     }
     case TODO_DELETED: {
         const list = state.channels[action.channelId];
+        const assignedDeleted = state.assigned.todos.some((todo) => todo.id === action.todoId);
+        const assigned = {
+            ...state.assigned,
+            todos: state.assigned.todos.filter((todo) => todo.id !== action.todoId),
+            total: Math.max(0, state.assigned.total - (assignedDeleted ? 1 : 0)),
+        };
         if (!list) {
-            return state;
+            return {...state, assigned};
         }
-        const deleted = list.todos.find((todo) => todo.id === action.todoId);
+        const deleted = list.active.todos.find((todo) => todo.id === action.todoId) ?? list.closed.todos.find((todo) => todo.id === action.todoId);
+        const deletedActiveRoot = Boolean(deleted && isActive(deleted) && (!deleted.parent_id || !list.active.todos.some((todo) => todo.id === deleted?.parent_id)));
         return {
             ...state,
             channels: {
                 ...state.channels,
                 [action.channelId]: {
                     ...list,
-                    todos: list.todos.filter((todo) => todo.id !== action.todoId),
+                    active: {
+                        ...list.active,
+                        todos: list.active.todos.filter((todo) => todo.id !== action.todoId),
+                        total: Math.max(0, list.active.total - (deletedActiveRoot ? 1 : 0)),
+                    },
+                    closed: {
+                        ...list.closed,
+                        todos: list.closed.todos.filter((todo) => todo.id !== action.todoId),
+                        total: Math.max(0, list.closed.total - (list.closed.todos.some((todo) => todo.id === action.todoId) ? 1 : 0)),
+                    },
                     open_count: Math.max(0, list.open_count - (deleted && isActive(deleted) ? 1 : 0)),
                     done_count: Math.max(0, list.done_count - (deleted && isClosed(deleted) ? 1 : 0)),
                 },
             },
-            assigned: {...state.assigned, todos: state.assigned.todos.filter((todo) => todo.id !== action.todoId)},
+            assigned,
         };
     }
     case SET_TAB:
         return {...state, rhsTab: action.tab};
-    case SET_SHOW_COMPLETED:
-        try {
-            localStorage.setItem(SHOW_COMPLETED_KEY, String(action.show));
-        } catch {
-            // Storage may be disabled; the in-memory preference still works.
-        }
-        return {...state, showCompleted: action.show};
     case OPEN_ADD_FORM:
         return {...state, rhsTab: 'channel', addForm: {open: true, prefillMessage: action.prefillMessage, post_id: action.postId, parent_id: action.parentId}};
     case CLOSE_ADD_FORM:
@@ -139,7 +185,7 @@ export function reducer(state: PluginState = initialState, action: PluginAction)
             if (!list) {
                 return state;
             }
-            return {...state, channels: {...state.channels, [action.target]: {...list, error: ''}}};
+            return {...state, channels: {...state.channels, [action.target]: {...list, [action.status]: {...list[action.status], error: ''}}}};
         }
     default:
         return state;

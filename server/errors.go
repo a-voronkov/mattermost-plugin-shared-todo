@@ -18,6 +18,8 @@ const (
 	// codeBusy: concurrent writers kept the request from being stored; nothing was changed and
 	// the same request may simply be retried.
 	codeBusy = "busy"
+	// codeTooManyComments: the todo already has MaxCommentsPerTodo comments.
+	codeTooManyComments = "too_many_comments"
 )
 
 // apiError is an error with an HTTP status that is safe to show to the user.

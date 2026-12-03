@@ -2,25 +2,14 @@ import React, {useEffect, useMemo, useRef, useState} from 'react';
 import {useDispatch, useSelector, useStore} from 'react-redux';
 import type {Dispatch} from 'redux';
 
-import {
-    assignedFailed,
-    channelFailed,
-    closeAddForm,
-    dismissError,
-    openAddForm,
-    setShowCompleted,
-    setTab,
-    todoDeleted,
-    todoUpserted,
-    type PluginAction,
-} from '../actions';
+import {assignedFailed, channelFailed, closeAddForm, dismissError, openAddForm, setTab, todoDeleted, todoUpserted, type PluginAction} from '../actions';
 import {ApiClient, ApiError} from '../client';
 import {loadAssigned, loadChannel, loadUsers, refreshAssignedIfShown, refreshChannelIfShown} from '../data';
 import {getTranslator} from '../i18n';
 import {selectCurrentChannelId, selectCurrentUser, selectPluginState, selectSiteURL} from '../selectors';
-import {isActive} from '../status';
 import {buildTodoTree, type TodoTreeNode} from '../tree';
-import type {AssignedTodo, CreateTodoInput, RootState, Todo, TodoStatus, UpdateTodoInput, UserProfile} from '../types';
+import {PAGE_SIZE} from '../types';
+import type {AssignedTodo, CreateTodoInput, RootState, Todo, TodoStatus, TodoViewStatus, UpdateTodoInput, UserProfile} from '../types';
 import {AddTodoForm} from './AddTodoForm';
 import {firstLine} from './TodoPicker';
 import {TodoItem} from './TodoItem';
@@ -43,9 +32,12 @@ export function SidebarRight(): React.ReactElement {
     const locale = currentUser?.locale;
     const t = useMemo(() => getTranslator(locale), [locale]);
     const list = plugin.channels[channelId];
+    const activeView = list?.active;
+    const closedView = list?.closed;
     const users = useMemo<Record<string, UserProfile | undefined>>(() => ({...plugin.users, ...hostProfiles}), [hostProfiles, plugin.users]);
     const [collapsedIds, setCollapsedIds] = useState<Set<string>>(() => new Set());
     const previousChannelId = useRef(channelId);
+    const requestedUserIds = useRef(new Set<string>());
 
     useEffect(() => {
         if (previousChannelId.current !== channelId) {
@@ -57,21 +49,37 @@ export function SidebarRight(): React.ReactElement {
     }, [channelId, dispatch, plugin.addForm.open]);
 
     useEffect(() => {
-        void loadChannel(dispatch, client, channelId, plugin.showCompleted);
-    }, [channelId, client, dispatch, plugin.showCompleted]);
+        const limit = selectPluginState(store.getState()).channels[channelId]?.active.limit ?? PAGE_SIZE;
+        void loadChannel(dispatch, client, channelId, 'active', limit);
+    }, [channelId, client, dispatch, store]);
+
+    useEffect(() => {
+        if (plugin.rhsTab !== 'completed') {
+            return;
+        }
+        // Reload on every visit: while the tab was not shown, nothing refreshed it (another
+        // channel's events are not followed), so what it holds may be stale.
+        const view = selectPluginState(store.getState()).channels[channelId]?.closed;
+        void loadChannel(dispatch, client, channelId, 'closed', view?.limit ?? PAGE_SIZE);
+    }, [channelId, client, dispatch, plugin.rhsTab, store]);
 
     useEffect(() => {
         // After a failure, wait for the user to dismiss the error (the retry) instead of
         // requesting again at once, in a loop, for as long as the tab is open.
         if (plugin.rhsTab === 'assigned' && !plugin.assigned.loaded && !plugin.assigned.loading && !plugin.assigned.error) {
-            void loadAssigned(dispatch, client, false);
+            void loadAssigned(dispatch, client, false, plugin.assigned.limit);
         }
-    }, [client, dispatch, plugin.assigned.error, plugin.assigned.loaded, plugin.assigned.loading, plugin.rhsTab]);
+    }, [client, dispatch, plugin.assigned.error, plugin.assigned.limit, plugin.assigned.loaded, plugin.assigned.loading, plugin.rhsTab]);
 
-    const visibleTodos = useMemo(
-        () => plugin.rhsTab === 'channel' ? (list?.todos ?? []) : plugin.assigned.todos,
-        [list?.todos, plugin.assigned.todos, plugin.rhsTab],
-    );
+    const visibleTodos = useMemo(() => {
+        if (plugin.rhsTab === 'assigned') {
+            return plugin.assigned.todos;
+        }
+        if (plugin.rhsTab === 'completed') {
+            return closedView?.todos ?? [];
+        }
+        return activeView?.todos ?? [];
+    }, [activeView?.todos, closedView?.todos, plugin.assigned.todos, plugin.rhsTab]);
     const directMessageUserId = useMemo(() => {
         if (channel?.type !== 'D' || !currentUserId) {
             return '';
@@ -86,18 +94,36 @@ export function SidebarRight(): React.ReactElement {
         return ids.find((id) => id !== currentUserId) ?? '';
     }, [channel?.name, channel?.type, currentUserId]);
     const missingUserIds = useMemo(() => {
-        const ids = visibleTodos.flatMap((todo) => [todo.creator_id, todo.assignee_id ?? '', todo.completed_by ?? '']);
+        const ids = visibleTodos.flatMap((todo) => [todo.creator_id, todo.created_via ?? '', todo.assignee_id ?? '', todo.completed_by ?? '']);
         if (directMessageUserId) {
             ids.push(directMessageUserId);
         }
-        return [...new Set(ids.filter((id) => id && !users[id]))];
+        return [...new Set(ids.filter((id) => id && !users[id] && !requestedUserIds.current.has(id)))];
     }, [directMessageUserId, users, visibleTodos]);
     const missingKey = missingUserIds.join(',');
+    // Each user is requested once; after a failed request, the ids may be asked for again
+    // (on the next render that needs them), not in a loop.
+    const requestUsers = (ids: string[]) => {
+        ids.forEach((id) => requestedUserIds.current.add(id));
+        void loadUsers(dispatch, client, ids).then((loaded) => {
+            if (!loaded) {
+                ids.forEach((id) => requestedUserIds.current.delete(id));
+            }
+        });
+    };
+    const latestRequestUsers = useRef(requestUsers);
+    latestRequestUsers.current = requestUsers;
     useEffect(() => {
         if (missingKey) {
-            void loadUsers(dispatch, client, missingKey.split(','));
+            latestRequestUsers.current(missingKey.split(','));
         }
-    }, [client, dispatch, missingKey]);
+    }, [missingKey]);
+    const onNeedUsers = (ids: string[]) => {
+        const missing = [...new Set(ids.filter((id) => id && !users[id] && !requestedUserIds.current.has(id)))];
+        if (missing.length) {
+            requestUsers(missing);
+        }
+    };
 
     // These run after an await: they read the store as it is then, not the render's snapshot.
     const refreshAfterMutation = async (changedChannelId: string) => {
@@ -109,8 +135,8 @@ export function SidebarRight(): React.ReactElement {
     };
     // Show the server's answer at once, then refetch: the change may also have completed or
     // reopened parents, which only the full list carries.
-    const applyAndRefresh = async (updated: Todo) => {
-        dispatch(todoUpserted(updated, selectPluginState(store.getState()).showCompleted));
+    const applyAndRefresh = async (updated: Todo, created = false) => {
+        dispatch(todoUpserted(updated, created));
         await refreshAfterMutation(updated.channel_id);
     };
     // Writes that send the revision the user saw: when the todo changed meanwhile, show the
@@ -140,16 +166,16 @@ export function SidebarRight(): React.ReactElement {
     const onSetParent = async (todo: Todo, parentId: string) => {
         await applyAndRefresh(await client.setParent(todo.channel_id, todo.id, parentId));
     };
-    const onItemError = (target: string, message: string) => {
+    const onItemError = (target: 'assigned' | TodoViewStatus, message: string) => {
         if (target === 'assigned') {
             dispatch(assignedFailed(message));
         } else {
-            dispatch(channelFailed(target, message));
+            dispatch(channelFailed(channelId, target, message));
         }
     };
     const onCreate = async (input: CreateTodoInput) => {
         try {
-            await applyAndRefresh(await client.createTodo(channelId, input));
+            await applyAndRefresh(await client.createTodo(channelId, input), true);
         } catch (error) {
             throw new Error(errorText(error));
         }
@@ -164,33 +190,44 @@ export function SidebarRight(): React.ReactElement {
         return next;
     });
 
-    const channelTodos = useMemo(
-        () => (list?.todos ?? []).filter((todo) => plugin.showCompleted || isActive(todo)),
-        [list?.todos, plugin.showCompleted],
-    );
+    const channelTodos = useMemo(() => activeView?.todos ?? [], [activeView?.todos]);
     const tree = useMemo(() => buildTodoTree(channelTodos), [channelTodos]);
-    const parentTodo = list?.todos.find((todo) => todo.id === plugin.addForm.parent_id);
+    const parentTodo = channelTodos.find((todo) => todo.id === plugin.addForm.parent_id) ?? closedView?.todos.find((todo) => todo.id === plugin.addForm.parent_id);
     // "Add todo" on another post starts a new draft (the form keeps its own state, so it must
     // remount); changing only the parent keeps what was typed.
-    const addFormKey = `${plugin.addForm.post_id}\n${plugin.addForm.prefillMessage}`;
-    const sharedItemProps = {siteURL, locale, users, t, onSetStatus, onEdit, onAssign, onDelete};
+    const addFormKey =`${plugin.addForm.post_id}\n${plugin.addForm.prefillMessage}`;
+    const sharedItemProps = {
+        siteURL,
+        locale,
+        users,
+        t,
+        onSetStatus,
+        onEdit,
+        onAssign,
+        onDelete,
+        onCommentsChanged: (todo: Todo) => refreshAfterMutation(todo.channel_id),
+        onNeedUsers,
+    };
     const directMessageUser = directMessageUserId ? users[directMessageUserId] : undefined;
     const directMessageFallback = channel?.display_name?.trim() ?? '';
     const directMessageSubtitle = !currentUserId ? '' :
         (directMessageUser?.username ? `@${directMessageUser.username}` :
             (directMessageFallback && !directMessageFallback.includes('__') ? directMessageFallback : ''));
-    const channelSubtitle = channel?.type === 'D' ?
-        directMessageSubtitle :
-        (channel?.display_name ?? '');
-    // Dismissing an error is the retry: a list that never loaded is requested again. (The
+    const channelSubtitle = channel?.type === 'D' ? directMessageSubtitle : (channel?.display_name ?? '');
+    // Dismissing an error is the retry: a view that never loaded is requested again. (The
     // assigned list's effect does that by itself once its error is cleared.)
-    const dismissAndRetry = (target: string) => {
-        dispatch(dismissError(target));
-        if (target === channelId && !list?.loaded) {
-            void loadChannel(dispatch, client, channelId, plugin.showCompleted);
+    const dismissAndRetry = (target: 'assigned' | TodoViewStatus) => {
+        if (target === 'assigned') {
+            dispatch(dismissError('assigned'));
+            return;
+        }
+        dispatch(dismissError(channelId, target));
+        const view = list?.[target];
+        if (!view?.loaded) {
+            void loadChannel(dispatch, client, channelId, target, view?.limit ?? PAGE_SIZE);
         }
     };
-    const renderError = (error: string, target: string) => error && (
+    const renderError = (error: string, target: 'assigned' | TodoViewStatus) => error && (
         <div className='shared-todo-error' role='alert'>
             <span>{error}</span>
             <button type='button' onClick={() => dismissAndRetry(target)}>{t('dismiss')}</button>
@@ -218,7 +255,7 @@ export function SidebarRight(): React.ReactElement {
                         dispatch(openAddForm('', '', todo.id));
                     }}
                     onSetParent={onSetParent}
-                    onError={(message) => onItemError(channelId, message)}
+                    onError={(message) => onItemError('active', message)}
                     {...sharedItemProps}
                 />
                 {!collapsed && node.children.map(renderTreeNode)}
@@ -230,6 +267,8 @@ export function SidebarRight(): React.ReactElement {
         (groups[todo.channel_id] ??= []).push(todo);
         return groups;
     }, {});
+    // The space keeps the tab's accessible name readable ("Completed 21", not "Completed21").
+    const badge = (count: number) => count > 0 && <>{' '}<span className='shared-todo-tab-badge'>{count}</span></>;
 
     return (
         <aside className='shared-todo-sidebar'>
@@ -243,13 +282,14 @@ export function SidebarRight(): React.ReactElement {
                 )}
             </header>
             <div className='shared-todo-tabs' role='tablist'>
-                <button type='button' role='tab' aria-selected={plugin.rhsTab === 'channel'} onClick={() => dispatch(setTab('channel'))}>{t('channel')}</button>
-                <button type='button' role='tab' aria-selected={plugin.rhsTab === 'assigned'} onClick={() => dispatch(setTab('assigned'))}>{t('assigned')}</button>
+                <button type='button' role='tab' aria-selected={plugin.rhsTab === 'channel'} onClick={() => dispatch(setTab('channel'))}>{t('channel')}{badge(list?.open_count ?? 0)}</button>
+                <button type='button' role='tab' aria-selected={plugin.rhsTab === 'assigned'} onClick={() => dispatch(setTab('assigned'))}>{t('assigned')}{badge(plugin.assigned.total)}</button>
+                <button type='button' role='tab' aria-selected={plugin.rhsTab === 'completed'} onClick={() => dispatch(setTab('completed'))}>{t('tabCompleted')}{badge(list?.done_count ?? 0)}</button>
             </div>
             <div className='shared-todo-content'>
-                {plugin.rhsTab === 'channel' ? (
+                {plugin.rhsTab === 'channel' && (
                     <>
-                        {renderError(list?.error ?? '', channelId)}
+                        {renderError(activeView?.error ?? '', 'active')}
                         {plugin.addForm.open && list?.can_write && (
                             <AddTodoForm
                                 key={addFormKey}
@@ -266,24 +306,19 @@ export function SidebarRight(): React.ReactElement {
                                 onClearParent={() => dispatch(openAddForm(plugin.addForm.prefillMessage, plugin.addForm.post_id))}
                             />
                         )}
-                        {list?.loading && !list.loaded && <div className='shared-todo-state'>{t('loading')}</div>}
-                        {!list?.loading && list?.loaded && list.open_count === 0 && <div className='shared-todo-state'>{t('emptyChannel')}</div>}
+                        {activeView?.loading && !activeView.loaded && <div className='shared-todo-state'>{t('loading')}</div>}
+                        {!activeView?.loading && activeView?.loaded && activeView.total === 0 && <div className='shared-todo-state'>{t('emptyChannel')}</div>}
                         {tree.map(renderTreeNode)}
-                        {Boolean(list?.done_count) && (
-                            <button
-                                type='button'
-                                className='shared-todo-completed-toggle'
-                                onClick={() => dispatch(setShowCompleted(!plugin.showCompleted))}
-                            >
-                                {plugin.showCompleted ? t('hideCompleted', {count: list?.done_count ?? 0}) : t('showCompleted', {count: list?.done_count ?? 0})}
-                            </button>
+                        {activeView?.loaded && tree.length < activeView.total && (
+                            <button type='button' className='shared-todo-show-more' disabled={activeView.loading} onClick={() => void loadChannel(dispatch, client, channelId, 'active', activeView.limit + PAGE_SIZE)}>{t('showMore')}</button>
                         )}
                     </>
-                ) : (
+                )}
+                {plugin.rhsTab === 'assigned' && (
                     <>
                         {renderError(plugin.assigned.error, 'assigned')}
                         {plugin.assigned.loading && !plugin.assigned.loaded && <div className='shared-todo-state'>{t('loading')}</div>}
-                        {!plugin.assigned.loading && plugin.assigned.loaded && plugin.assigned.todos.length === 0 && <div className='shared-todo-state'>{t('emptyAssigned')}</div>}
+                        {!plugin.assigned.loading && plugin.assigned.loaded && plugin.assigned.total === 0 && <div className='shared-todo-state'>{t('emptyAssigned')}</div>}
                         {Object.values(assignedGroups).map((todos) => {
                             const first = todos[0];
                             if (!first) {
@@ -292,22 +327,16 @@ export function SidebarRight(): React.ReactElement {
                             const teamName = first.team_name || currentTeamName;
                             return (
                                 <section className='shared-todo-group' key={first.channel_id}>
-                                    <button
-                                        type='button'
-                                        className='shared-todo-group__header'
-                                        onClick={() => window.WebappUtils?.browserHistory.push(`/${teamName}/channels/${first.channel_name}`)}
-                                    >
-                                        {first.channel_display_name}
-                                    </button>
+                                    <button type='button' className='shared-todo-group__header' onClick={() => window.WebappUtils?.browserHistory.push(`/${teamName}/channels/${first.channel_name}`)}>{first.channel_display_name}</button>
                                     {todos.map((todo) => {
                                         const parent = plugin.assigned.todos.find((candidate) => candidate.id === todo.parent_id) ??
-                                            plugin.channels[todo.channel_id]?.todos.find((candidate) => candidate.id === todo.parent_id);
+                                            plugin.channels[todo.channel_id]?.active.todos.find((candidate) => candidate.id === todo.parent_id);
                                         return (
                                             <TodoItem
                                                 key={todo.id}
                                                 todo={todo}
                                                 assignedView={true}
-                                                parentMessage={parent ? firstLine(parent.message) : undefined}
+                                                parentMessage={parent ? firstLine(parent.message) : todo.parent_message}
                                                 canWrite={todo.can_write}
                                                 onError={(message) => onItemError('assigned', message)}
                                                 {...sharedItemProps}
@@ -317,6 +346,30 @@ export function SidebarRight(): React.ReactElement {
                                 </section>
                             );
                         })}
+                        {plugin.assigned.loaded && plugin.assigned.todos.length < plugin.assigned.total && (
+                            <button type='button' className='shared-todo-show-more' disabled={plugin.assigned.loading} onClick={() => void loadAssigned(dispatch, client, false, plugin.assigned.limit + PAGE_SIZE)}>{t('showMore')}</button>
+                        )}
+                    </>
+                )}
+                {plugin.rhsTab === 'completed' && (
+                    <>
+                        {renderError(closedView?.error ?? '', 'closed')}
+                        {closedView?.loading && !closedView.loaded && <div className='shared-todo-state'>{t('loading')}</div>}
+                        {!closedView?.loading && closedView?.loaded && closedView.total === 0 && <div className='shared-todo-state'>{t('emptyCompleted')}</div>}
+                        {closedView?.todos.map((todo) => (
+                            <TodoItem
+                                key={todo.id}
+                                todo={todo}
+                                assignedView={true}
+                                parentMessage={todo.parent_message}
+                                canWrite={Boolean(list?.can_write)}
+                                onError={(message) => onItemError('closed', message)}
+                                {...sharedItemProps}
+                            />
+                        ))}
+                        {closedView?.loaded && closedView.todos.length < closedView.total && (
+                            <button type='button' className='shared-todo-show-more' disabled={closedView.loading} onClick={() => void loadChannel(dispatch, client, channelId, 'closed', closedView.limit + PAGE_SIZE)}>{t('showMore')}</button>
+                        )}
                     </>
                 )}
             </div>
