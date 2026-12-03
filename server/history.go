@@ -42,6 +42,9 @@ type HistoryEntry struct {
 type historyRecord struct {
 	ChannelID string         `json:"channel_id"`
 	Entries   []HistoryEntry `json:"entries"`
+	// Expiring: the todo was deleted, so the history expires historyRetentionSeconds after
+	// its last entry.
+	Expiring bool `json:"expiring,omitempty"`
 }
 
 // trackedFields are the fields a history entry reports, with how to read them.
@@ -85,14 +88,13 @@ func historyChanges(before, after *Todo) map[string]FieldChange {
 func historyKey(todoID string) string { return historyKeyPrefix + todoID }
 
 // AppendHistory adds entry to the todo's history. With expire, the history is kept for
-// historyRetentionSeconds more and then disappears (the todo is gone).
+// historyRetentionSeconds more and then disappears (the todo is gone). That is remembered: an
+// entry appended later (the side effects of requests run concurrently, so an update may be
+// recorded after the deletion) keeps the expiry instead of making the history permanent.
 func (s *Store) AppendHistory(todoID, channelID string, entry HistoryEntry, expire bool) error {
 	key := historyKey(todoID)
-	var expireIn int64
-	if expire {
-		expireIn = historyRetentionSeconds
-	}
 	for i := 0; i < storeRetries; i++ {
+		contentionPause(i)
 		raw, appErr := s.api.KVGet(key)
 		if appErr != nil {
 			return errors.Wrap(appErr, "failed to load todo history")
@@ -106,6 +108,11 @@ func (s *Store) AppendHistory(todoID, channelID string, entry HistoryEntry, expi
 		record.Entries = append(record.Entries, entry)
 		if extra := len(record.Entries) - maxHistoryEntries; extra > 0 {
 			record.Entries = record.Entries[extra:]
+		}
+		record.Expiring = record.Expiring || expire
+		var expireIn int64
+		if record.Expiring {
+			expireIn = historyRetentionSeconds
 		}
 		updated, err := json.Marshal(record)
 		if err != nil {

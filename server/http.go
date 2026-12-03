@@ -115,17 +115,27 @@ func (h *httpAPI) fail(w http.ResponseWriter, r *http.Request, err error) {
 		return
 	}
 	if errors.Is(err, errStoreContention) {
-		writeError(w, http.StatusConflict, err.Error())
+		h.writeAPIError(w, &apiError{Status: http.StatusConflict, Code: codeBusy, Operation: -1, Message: err.Error()})
 		return
 	}
 	h.api.LogError("Request failed", "method", r.Method, "url", r.URL.Path, "err", err.Error())
 	writeError(w, http.StatusInternalServerError, "internal error")
 }
 
+// decode reads a JSON body into v; an empty body leaves v as it is. Unknown fields are refused:
+// a misspelled "expected_revision" would otherwise turn the revision check off silently.
 func decode(r *http.Request, v any) error {
-	body := http.MaxBytesReader(nil, r.Body, maxRequestBody)
-	if err := json.NewDecoder(body).Decode(v); err != nil && !errors.Is(err, io.EOF) {
-		return badRequest("invalid request body")
+	dec := json.NewDecoder(http.MaxBytesReader(nil, r.Body, maxRequestBody))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		return badRequest("invalid request body: " + err.Error())
+	}
+	var extra json.RawMessage
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		return badRequest("invalid request body: unexpected data after the JSON value")
 	}
 	return nil
 }

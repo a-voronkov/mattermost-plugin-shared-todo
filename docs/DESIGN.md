@@ -131,20 +131,25 @@ authenticated by Mattermost (`Mattermost-User-ID` header); the webapp must send
 
 **Errors**: non-2xx with body
 `{"error": "<message>", "code"?: "<code>", "operation"?: <index>, "todo"?: Todo}`.
-Statuses: 400 bad input, 401 no `Mattermost-User-ID`, 403 no permission, 404 unknown
-channel/todo (also for a channel the user cannot read, so its existence is not
-revealed), 409 a conflict (see codes; also: too many open todos, the channel's stored list
-would exceed 4 MiB, or concurrent writers kept winning the race — retry), 422 an
-`Idempotency-Key` reused for a different request, 500 otherwise. Codes:
+Statuses: 400 bad input (including an unknown field in the body: a misspelled
+`expected_revision` must not silently turn the check off), 401 no `Mattermost-User-ID`,
+403 no permission, 404 unknown channel/todo (also for a channel the user cannot read, so
+its existence is not revealed), 409 a conflict (see codes; also: too many open todos, the
+channel's stored list would exceed 4 MiB), 422 an `Idempotency-Key` reused for a different
+request, 500 otherwise (also when a lookup of a user, membership or post failed, as opposed
+to finding nothing). Codes:
 
 | `code` | Status | Meaning |
 |---|---|---|
 | `revision_mismatch` | 409 | `expected_revision` is not the todo's revision; `todo` is the current todo |
-| `external_ref_exists` | 409 | another todo of the channel has this `external_ref`; `todo` is that todo |
+| `external_ref_exists` | 409 | a stored todo of the channel has this `external_ref`; `todo` is that todo |
 | `idempotency_key_reused` | 422 | the key was used with a different body or query |
 | `in_progress` | 409 | a request with the same key is still running |
+| `busy` | 409 | concurrent writers kept winning the race; nothing changed, retry the same request |
 
-`operation` is the index of the failing operation of a batch (absent elsewhere).
+`operation` is the index of the failing operation of a batch (absent elsewhere). The `todo`
+of an error is always the todo as stored, never as the failed batch had changed it; two
+operations of one batch giving the same `external_ref` are a 400.
 
 Every todo in a response carries extra computed fields for the requesting user:
 `"can_delete": bool`, `"subtask_count": n`, `"subtask_done_count": n`.
@@ -173,20 +178,22 @@ never overwrites a change it has not seen.
 Every `POST`, `PATCH` and `DELETE` honours an `Idempotency-Key` header (1–255 characters),
 scoped to the user, method and path. A retry with the same key and the same body and query
 gets the recorded response again, with the header `Idempotent-Replayed: true`, instead of
-running twice. Successes and client errors are recorded for 24 hours; `409` and `5xx`
-answers are not, so their retry runs again. The same key with a different request gets
-`422 idempotency_key_reused`; a retry while the first request still runs gets
-`409 in_progress`. A request that has not finished after 60 seconds is presumed dead and a
-retry takes its key over. As a second line of defence, `external_ref` is unique per
-channel: a retried create whose first attempt was stored but not recorded gets
-`409 external_ref_exists` with the existing todo instead of a duplicate.
+running twice. Successes are recorded for 24 hours. Errors are not: every error is answered
+before anything is stored, and its cause may go away (the bot was added to the channel
+meanwhile), so the retry runs again and the key is free for a different request. The same
+key with a different request gets `422 idempotency_key_reused`; a retry while the first
+request still runs gets `409 in_progress`. A request that has not finished after 5 minutes
+is presumed dead and a retry takes its key over, whatever its body. As a second line of
+defence, `external_ref` is unique per channel: a retried create whose first attempt was
+stored but not recorded gets `409 external_ref_exists` with the existing todo instead of a
+duplicate.
 
 ### Endpoints
 
 | Method & path | Body | Response |
 |---|---|---|
 | `GET /channels/{channel_id}/todos?include_done=true\|false` | — | `{"channel_id", "revision", "todos": [Todo], "open_count": n, "done_count": n, "can_write": bool}` — active todos first (stored order, newest first), then closed todos (if requested) by `completed_at` desc. `open_count` counts active todos, `done_count` closed ones |
-| `GET /channels/{channel_id}/todos?external_ref=…` / `?post_id=…` | — | same shape, only the todos with that `external_ref` / created from that post, any status |
+| `GET /channels/{channel_id}/todos?external_ref=…` / `?post_id=…` | — | same shape, only the todos with that `external_ref` / created from that post, any status; 400 if both are empty |
 | `GET /channels/{channel_id}/todos/{todo_id}/tree` | — | same shape: the todo and all its descendants, any status, depth-first, siblings oldest first |
 | `GET /channels/{channel_id}/todos/{todo_id}/history` | — | `{"todo_id", "entries": [HistoryEntry]}`, newest first; readable for 30 days after the todo was deleted |
 | `POST /channels/{channel_id}/todos` | `{"message", "description"?, "assignee_id"?, "parent_id"?, "post_id"?, "reply_to_thread"?, "auto_complete"?, "status"?, "blocked_reason"?, "result"?, "external_ref"?}` | `201` Todo |

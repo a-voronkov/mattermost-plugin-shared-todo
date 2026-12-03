@@ -10,11 +10,11 @@ import {SidebarRight} from './SidebarRight';
 
 const currentUser: UserProfile = {id: 'user-1', username: 'alex', first_name: 'Alex', last_name: '', nickname: '', locale: 'en'};
 
-function makeStore(channel: Channel, profiles: Record<string, UserProfile> = {'user-1': currentUser}) {
+function makeStore(channel: Channel, profiles: Record<string, UserProfile> = {'user-1': currentUser}, currentUserId = 'user-1') {
     const host = {
         entities: {
             channels: {currentChannelId: channel.id, channels: {[channel.id]: channel}},
-            users: {currentUserId: 'user-1', profiles},
+            users: {currentUserId, profiles},
             teams: {currentTeamId: 'team-1', teams: {'team-1': {id: 'team-1', name: 'core'}}},
             general: {config: {SiteURL: ''}},
             posts: {posts: {}},
@@ -85,6 +85,51 @@ describe('SidebarRight', () => {
 
         expect(screen.queryByText('user-1__user-2')).toBeNull();
         await waitFor(() => expect(screen.getByText('@maria')).not.toBeNull());
+    });
+
+    it('falls back to a safe direct message display name when the peer profile is unavailable', () => {
+        globalThis.fetch = jest.fn().mockImplementation((url: string) => {
+            if (url.endsWith('/api/v4/users/ids')) {
+                return Promise.resolve({ok: true, status: 200, text: async () => JSON.stringify([])});
+            }
+            return Promise.resolve(emptyList('dm-1'));
+        }) as unknown as typeof fetch;
+        const store = makeStore({id: 'dm-1', display_name: 'Alex, Maria', name: 'user-1__user-2', type: 'D', team_id: ''});
+
+        render(<Provider store={store}><SidebarRight/></Provider>);
+
+        expect(screen.getByText('Alex, Maria')).not.toBeNull();
+        expect(screen.queryByText('user-1__user-2')).toBeNull();
+    });
+
+    it('does not use a raw direct message name as the display name fallback', () => {
+        globalThis.fetch = jest.fn().mockImplementation((url: string) => {
+            if (url.endsWith('/api/v4/users/ids')) {
+                return Promise.resolve({ok: true, status: 200, text: async () => JSON.stringify([])});
+            }
+            return Promise.resolve(emptyList('dm-1'));
+        }) as unknown as typeof fetch;
+        const store = makeStore({id: 'dm-1', display_name: 'user-1__user-2', name: 'user-1__user-2', type: 'D', team_id: ''});
+
+        render(<Provider store={store}><SidebarRight/></Provider>);
+
+        expect(screen.queryByText('user-1__user-2')).toBeNull();
+    });
+
+    it('shows no direct message peer until the current user is known', () => {
+        globalThis.fetch = jest.fn().mockResolvedValue(emptyList('dm-1')) as unknown as typeof fetch;
+        const peer: UserProfile = {id: 'user-2', username: 'maria', first_name: 'Maria', last_name: '', nickname: ''};
+        const store = makeStore(
+            {id: 'dm-1', display_name: 'Alex, Maria', name: 'user-1__user-2', type: 'D', team_id: ''},
+            {'user-1': currentUser, 'user-2': peer},
+            '',
+        );
+
+        render(<Provider store={store}><SidebarRight/></Provider>);
+
+        expect(screen.queryByText('@alex')).toBeNull();
+        expect(screen.queryByText('@maria')).toBeNull();
+        expect(screen.queryByText('Alex, Maria')).toBeNull();
     });
 
     it('uses the current user for a direct message with yourself', () => {

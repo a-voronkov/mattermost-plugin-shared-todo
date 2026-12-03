@@ -181,7 +181,7 @@ func (s *Service) recordHistory(actorID string, ch *change, created, modified []
 		if len(changes) == 0 {
 			continue
 		}
-		appendEntry(a.ID, HistoryEntry{At: a.UpdateAt, ActorID: actorID, Action: historyUpdated, Auto: !ch.targets[a.ID], Changes: changes}, false)
+		appendEntry(a.ID, HistoryEntry{At: a.UpdateAt, ActorID: actorID, Action: historyUpdated, Auto: !ch.asked[a.ID], Changes: changes}, false)
 	}
 	for _, b := range ch.deleted {
 		appendEntry(b.ID, HistoryEntry{At: ch.now, ActorID: actorID, Action: historyDeleted}, true)

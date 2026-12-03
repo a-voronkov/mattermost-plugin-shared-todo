@@ -63,18 +63,60 @@ describe('TodoItem', () => {
         render(<TodoItem todo={openTodo} canWrite={true} siteURL='' locale='en' users={users} t={getTranslator('en')} {...handlers} onSetStatus={onSetStatus}/>);
 
         const statusButton = screen.getByRole('button', {name: 'Planned'});
-        fireEvent.keyDown(statusButton, {key: 'Enter'});
+        fireEvent.click(statusButton);
         let listbox = screen.getByRole('listbox', {name: 'Status'});
         expect(screen.getAllByRole('option')).toHaveLength(5);
         fireEvent.keyDown(listbox, {key: 'Escape'});
         expect(screen.queryByRole('listbox', {name: 'Status'})).toBeNull();
 
-        fireEvent.keyDown(statusButton, {key: ' '});
+        fireEvent.click(statusButton);
         listbox = screen.getByRole('listbox', {name: 'Status'});
         fireEvent.keyDown(listbox, {key: 'ArrowDown'});
         fireEvent.keyDown(listbox, {key: 'Enter'});
 
         expect(onSetStatus).toHaveBeenCalledWith(openTodo, 'in_progress');
+    });
+
+    it('keeps status options out of the tab order while allowing mouse selection', () => {
+        const onSetStatus = jest.fn();
+        render(<TodoItem todo={openTodo} canWrite={true} siteURL='' locale='en' users={users} t={getTranslator('en')} {...handlers} onSetStatus={onSetStatus}/>);
+
+        fireEvent.click(screen.getByRole('button', {name: 'Planned'}));
+        const options = screen.getAllByRole('option');
+        expect(options.every((option) => option.tabIndex === -1)).toBe(true);
+        fireEvent.click(screen.getByRole('option', {name: 'In progress'}));
+
+        expect(onSetStatus).toHaveBeenCalledWith(openTodo, 'in_progress');
+    });
+
+    it('closes the status list and blocked prompt when another todo receives a mouse down', () => {
+        render(
+            <div>
+                <TodoItem todo={openTodo} canWrite={true} siteURL='' locale='en' users={users} t={getTranslator('en')} {...handlers}/>
+                <TodoItem todo={{...openTodo, id: 'todo-2'}} canWrite={true} siteURL='' locale='en' users={users} t={getTranslator('en')} {...handlers}/>
+            </div>,
+        );
+
+        const statusButtons = screen.getAllByRole('button', {name: 'Planned'});
+        fireEvent.click(statusButtons[0]);
+        fireEvent.mouseDown(statusButtons[1]);
+        expect(screen.queryByRole('listbox', {name: 'Status'})).toBeNull();
+
+        fireEvent.click(statusButtons[0]);
+        fireEvent.click(screen.getByRole('option', {name: /Blocked/}));
+        expect(screen.getByRole('dialog', {name: 'Blocked'})).not.toBeNull();
+        fireEvent.mouseDown(statusButtons[1]);
+        expect(screen.queryByRole('dialog', {name: 'Blocked'})).toBeNull();
+    });
+
+    it('returns focus to the status button after a successful selection', async () => {
+        render(<TodoItem todo={openTodo} canWrite={true} siteURL='' locale='en' users={users} t={getTranslator('en')} {...handlers}/>);
+
+        const statusButton = screen.getByRole('button', {name: 'Planned'});
+        fireEvent.click(statusButton);
+        fireEvent.click(screen.getByRole('option', {name: 'In progress'}));
+
+        await waitFor(() => expect(document.activeElement).toBe(statusButton));
     });
 
     it('requires a reason before setting blocked', () => {
@@ -92,8 +134,46 @@ describe('TodoItem', () => {
         expect(onSetStatus).toHaveBeenCalledWith(openTodo, 'blocked', 'Waiting for review');
     });
 
+    it('allows changing the reason of an already blocked todo', () => {
+        const onSetStatus = jest.fn();
+        const blocked = {...openTodo, status: 'blocked' as const, blocked_reason: 'Old reason'};
+        render(<TodoItem todo={blocked} canWrite={true} siteURL='' locale='en' users={users} t={getTranslator('en')} {...handlers} onSetStatus={onSetStatus}/>);
+
+        fireEvent.click(screen.getByRole('button', {name: 'Blocked'}));
+        fireEvent.click(screen.getByRole('option', {name: /Blocked/}));
+        const reason = screen.getByRole('textbox', {name: 'Reason'});
+        expect((reason as HTMLInputElement).value).toBe('Old reason');
+        fireEvent.change(reason, {target: {value: 'New reason'}});
+        fireEvent.click(screen.getByRole('button', {name: 'Confirm'}));
+
+        expect(onSetStatus).toHaveBeenCalledWith(blocked, 'blocked', 'New reason');
+    });
+
+    it('closes the blocked prompt without a request when its reason is unchanged', () => {
+        const onSetStatus = jest.fn();
+        const blocked = {...openTodo, status: 'blocked' as const, blocked_reason: 'Same reason'};
+        render(<TodoItem todo={blocked} canWrite={true} siteURL='' locale='en' users={users} t={getTranslator('en')} {...handlers} onSetStatus={onSetStatus}/>);
+
+        fireEvent.click(screen.getByRole('button', {name: 'Blocked'}));
+        fireEvent.click(screen.getByRole('option', {name: /Blocked/}));
+        fireEvent.click(screen.getByRole('button', {name: 'Confirm'}));
+
+        expect(onSetStatus).not.toHaveBeenCalled();
+        expect(screen.queryByRole('dialog', {name: 'Blocked'})).toBeNull();
+    });
+
     it('does not open the status menu for read-only users', () => {
         render(<TodoItem todo={openTodo} canWrite={false} siteURL='' locale='en' users={users} t={getTranslator('en')} {...handlers}/>);
+        expect(screen.queryByRole('button', {name: 'Planned'})).toBeNull();
+        expect(screen.getByText('Planned')).not.toBeNull();
+        expect(screen.queryByRole('listbox', {name: 'Status'})).toBeNull();
+    });
+
+    it('does not allow status changes while editing', () => {
+        render(<TodoItem todo={openTodo} canWrite={true} siteURL='' locale='en' users={users} t={getTranslator('en')} {...handlers}/>);
+        fireEvent.click(screen.getByRole('button', {name: 'Todo actions'}));
+        fireEvent.click(screen.getByRole('menuitem', {name: 'Edit'}));
+
         expect(screen.queryByRole('button', {name: 'Planned'})).toBeNull();
         expect(screen.getByText('Planned')).not.toBeNull();
         expect(screen.queryByRole('listbox', {name: 'Status'})).toBeNull();
@@ -172,6 +252,28 @@ describe('TodoItem', () => {
         expect(screen.getByText(/Waiting for approval/)).not.toBeNull();
     });
 
+    it('renders cancellation metadata for a cancelled todo', () => {
+        const cancelled = {...openTodo, status: 'cancelled' as const, completed_at: Date.UTC(2024, 0, 3), completed_by: 'finisher'};
+        render(<TodoItem todo={cancelled} canWrite={true} siteURL='' locale='en' users={users} t={getTranslator('en')} {...handlers}/>);
+
+        expect(screen.getByText(/Cancelled by @maria/)).not.toBeNull();
+        expect(screen.queryByText(/Completed by @maria/)).toBeNull();
+    });
+
+    it('shows a bot tag for a bot assignee', () => {
+        const bot: UserProfile = {id: 'bot-1', username: 'release-bot', first_name: '', last_name: '', nickname: '', is_bot: true};
+        render(<TodoItem todo={{...openTodo, assignee_id: bot.id}} canWrite={true} siteURL='' locale='en' users={{...users, [bot.id]: bot}} t={getTranslator('en')} {...handlers}/>);
+
+        expect(screen.getByText('BOT').classList.contains('shared-todo-bot-tag')).toBe(true);
+    });
+
+    it('falls back to the open status details for an unknown status', () => {
+        const unknownStatus = {...openTodo, status: 'future' as Todo['status']};
+        render(<TodoItem todo={unknownStatus} canWrite={true} siteURL='' locale='en' users={users} t={getTranslator('en')} {...handlers}/>);
+
+        expect(screen.getByRole('button', {name: 'Planned'})).not.toBeNull();
+    });
+
     it('leaves edit mode and reports a revision conflict', async () => {
         const onEdit = jest.fn().mockRejectedValue(new ApiError('Revision mismatch', 409, 'revision_mismatch', {...openTodo, revision: 4}));
         const onError = jest.fn();
@@ -194,5 +296,6 @@ describe('TodoItem', () => {
 
         await waitFor(() => expect(onError).toHaveBeenCalledWith('This todo was changed meanwhile; showing the current version'));
         expect(screen.queryByRole('listbox', {name: 'Status'})).toBeNull();
+        await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('button', {name: 'Planned'})));
     });
 });

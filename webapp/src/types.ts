@@ -56,11 +56,10 @@ export interface UserProfile {
     last_name: string;
     nickname: string;
     locale?: string;
-}
-
-export interface Member extends UserProfile {
     is_bot?: boolean;
 }
+
+export type Member = UserProfile;
 
 export interface Channel {
     id: string;

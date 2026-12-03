@@ -73,7 +73,7 @@ export function SidebarRight(): React.ReactElement {
         [list?.todos, plugin.assigned.todos, plugin.rhsTab],
     );
     const directMessageUserId = useMemo(() => {
-        if (channel?.type !== 'D') {
+        if (channel?.type !== 'D' || !currentUserId) {
             return '';
         }
         const ids = channel.name.split('__');
@@ -175,8 +175,12 @@ export function SidebarRight(): React.ReactElement {
     const addFormKey = `${plugin.addForm.post_id}\n${plugin.addForm.prefillMessage}`;
     const sharedItemProps = {siteURL, locale, users, t, onSetStatus, onEdit, onAssign, onDelete};
     const directMessageUser = directMessageUserId ? users[directMessageUserId] : undefined;
+    const directMessageFallback = channel?.display_name?.trim() ?? '';
+    const directMessageSubtitle = !currentUserId ? '' :
+        (directMessageUser?.username ? `@${directMessageUser.username}` :
+            (directMessageFallback && !directMessageFallback.includes('__') ? directMessageFallback : ''));
     const channelSubtitle = channel?.type === 'D' ?
-        (directMessageUser?.username ? `@${directMessageUser.username}` : '') :
+        directMessageSubtitle :
         (channel?.display_name ?? '');
     // Dismissing an error is the retry: a list that never loaded is requested again. (The
     // assigned list's effect does that by itself once its error is cleared.)

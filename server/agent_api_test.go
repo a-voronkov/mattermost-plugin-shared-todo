@@ -319,6 +319,174 @@ func TestExternalRefIsUnique(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestBatchErrorsShowTheStoredTodo(t *testing.T) {
+	f := newFixture(t)
+	stored, err := f.svc.Create(f.alice.Id, f.town.Id, CreateRequest{Message: "stored", ExternalRef: "job-1"})
+	require.NoError(t, err)
+
+	// The same external_ref twice in one batch is the batch's own mistake: no todo to adopt.
+	_, err = f.svc.Batch(f.alice.Id, f.town.Id, []Operation{
+		{Op: opCreate, Message: ptr("a"), ExternalRef: ptr("job-2")},
+		{Op: opCreate, Message: ptr("b"), ExternalRef: ptr("job-2")},
+	})
+	ae := apiErr(t, err)
+	assert.Equal(t, http.StatusBadRequest, ae.Status)
+	assert.Equal(t, 1, ae.Operation)
+	assert.Nil(t, ae.View)
+
+	// A conflict with a stored todo shows it as stored, not as the failed batch changed it.
+	_, err = f.svc.Batch(f.alice.Id, f.town.Id, []Operation{
+		{Op: opSetStatus, TodoID: stored.ID, Status: StatusDone},
+		{Op: opCreate, Message: ptr("again"), ExternalRef: ptr("job-1")},
+	})
+	ae = apiErr(t, err)
+	assert.Equal(t, codeExternalRefExists, ae.Code)
+	require.NotNil(t, ae.View)
+	assert.Equal(t, stored.ID, ae.View.ID)
+	assert.Equal(t, StatusOpen, ae.View.Status)
+	assert.Equal(t, int64(1), ae.View.Revision)
+
+	// Nor with subtasks the batch had added.
+	_, err = f.svc.Batch(f.alice.Id, f.town.Id, []Operation{
+		{Op: opCreate, ParentID: ptr(stored.ID), Message: ptr("child")},
+		{Op: opSetStatus, TodoID: stored.ID, Status: StatusInProgress, ExpectedRevision: ptr(int64(7))},
+	})
+	ae = apiErr(t, err)
+	assert.Equal(t, codeRevisionMismatch, ae.Code)
+	require.NotNil(t, ae.View)
+	assert.Equal(t, 0, ae.View.SubtaskCount)
+}
+
+func TestBatchOrderAndRefsAfterDeletes(t *testing.T) {
+	f := newFixture(t)
+	resp, err := f.svc.Batch(f.alice.Id, f.town.Id, []Operation{
+		{Op: opCreate, Ref: "root", Message: ptr("root")},
+		{Op: opCreate, Ref: "a", ParentRef: "root", Message: ptr("a")},
+		{Op: opCreate, Ref: "b", ParentRef: "root", Message: ptr("b")},
+		{Op: opDelete, TodoRef: "a"},
+		{Op: opCreate, Ref: "c", ParentRef: "root", Message: ptr("c")},
+	})
+	require.NoError(t, err)
+	assert.NotContains(t, resp.Refs, "a", "a deleted todo has no ref")
+	tree, err := f.svc.Tree(f.alice.Id, f.town.Id, resp.Refs["root"])
+	require.NoError(t, err)
+	var order []string
+	for _, v := range tree.Todos {
+		order = append(order, v.Message)
+		assert.LessOrEqual(t, v.CreateAt, f.clock, "nothing is created in the future")
+	}
+	assert.Equal(t, []string{"root", "b", "c"}, order)
+}
+
+func TestBatchRefOfADeletedTodoIsNotFound(t *testing.T) {
+	f := newFixture(t)
+	_, err := f.svc.Batch(f.alice.Id, f.town.Id, []Operation{
+		{Op: opCreate, Ref: "p", Message: ptr("parent")},
+		{Op: opDelete, TodoRef: "p"},
+		{Op: opCreate, ParentRef: "p", Message: ptr("child")},
+	})
+	ae := apiErr(t, err)
+	assert.Equal(t, 2, ae.Operation, "not created at the top level instead")
+	list, _ := f.svc.List(f.alice.Id, f.town.Id, true)
+	assert.Empty(t, list.Todos)
+}
+
+func TestBatchTodosComeAfterStoredSiblings(t *testing.T) {
+	f := newFixture(t)
+	f.svc.now = func() int64 { return f.clock } // everything within the same millisecond
+	parent, err := f.svc.Create(f.alice.Id, f.town.Id, CreateRequest{Message: "parent"})
+	require.NoError(t, err)
+	_, err = f.svc.Create(f.alice.Id, f.town.Id, CreateRequest{Message: "first", ParentID: parent.ID})
+	require.NoError(t, err)
+	_, err = f.svc.Batch(f.alice.Id, f.town.Id, []Operation{
+		{Op: opCreate, ParentID: ptr(parent.ID), Message: ptr("second")},
+		{Op: opCreate, ParentID: ptr(parent.ID), Message: ptr("third")},
+	})
+	require.NoError(t, err)
+	tree, err := f.svc.Tree(f.alice.Id, f.town.Id, parent.ID)
+	require.NoError(t, err)
+	var order []string
+	for _, v := range tree.Todos {
+		order = append(order, v.Message)
+	}
+	assert.Equal(t, []string{"parent", "first", "second", "third"}, order)
+}
+
+func TestDeleteKeepsMovedSubtasksFromPruning(t *testing.T) {
+	f := newFixture(t)
+	f.cfg.MaxDoneTodosPerChannel = json.RawMessage(`1`)
+	resp, err := f.svc.Batch(f.alice.Id, f.town.Id, []Operation{
+		{Op: opCreate, Ref: "x", Message: ptr("x")},
+		{Op: opCreate, Ref: "y", ParentRef: "x", Message: ptr("y"), Status: StatusDone},
+	})
+	require.NoError(t, err)
+	// A later closed todo: one over the limit, and y (under an open parent) is not prunable yet.
+	_, err = f.svc.Create(f.alice.Id, f.town.Id, CreateRequest{Message: "later", Status: StatusDone})
+	require.NoError(t, err)
+	// Deleting x moves y up; y is the oldest closed todo, but this request moved it.
+	require.NoError(t, f.svc.Delete(f.alice.Id, f.town.Id, resp.Refs["x"]))
+	moved := f.stored(t, resp.Refs["y"])
+	assert.Empty(t, moved.ParentID)
+}
+
+func TestFindNeedsAFilter(t *testing.T) {
+	f := newFixture(t)
+	_, err := f.svc.Create(f.alice.Id, f.town.Id, CreateRequest{Message: "any"})
+	require.NoError(t, err)
+	_, err = f.svc.Find(f.alice.Id, f.town.Id, "  ", "")
+	assert.Equal(t, http.StatusBadRequest, statusOf(t, err))
+}
+
+func TestHistoryOfADeletedTodoKeepsExpiring(t *testing.T) {
+	f := newFixture(t)
+	id := model.NewId()
+	require.NoError(t, f.store.AppendHistory(id, f.town.Id, HistoryEntry{Action: historyDeleted}, true))
+	// The side effects of an earlier request, recorded late.
+	require.NoError(t, f.store.AppendHistory(id, f.town.Id, HistoryEntry{Action: historyUpdated}, false))
+	assert.Equal(t, int64(historyRetentionSeconds), f.api.expiry[historyKey(id)])
+}
+
+func TestHistoryAutoMeansNoOperationChangedIt(t *testing.T) {
+	f := newFixture(t)
+	resp, err := f.svc.Batch(f.alice.Id, f.town.Id, []Operation{
+		{Op: opCreate, Ref: "p", Message: ptr("parent"), AutoComplete: ptr(true)},
+		{Op: opCreate, Ref: "c", ParentRef: "p", Message: ptr("child")},
+	})
+	require.NoError(t, err)
+	parent, child := resp.Refs["p"], resp.Refs["c"]
+	// Naming the parent without changing it does not make its auto-completion asked for.
+	_, err = f.svc.Batch(f.alice.Id, f.town.Id, []Operation{
+		{Op: opSetStatus, TodoID: parent, Status: StatusOpen},
+		{Op: opSetStatus, TodoID: child, Status: StatusDone},
+	})
+	require.NoError(t, err)
+	entries, err := f.svc.History(f.alice.Id, f.town.Id, parent)
+	require.NoError(t, err)
+	assert.Equal(t, StatusDone, entries[0].Changes["status"].To)
+	assert.True(t, entries[0].Auto)
+}
+
+func TestThreadRepliesAreGroupedPerRootPost(t *testing.T) {
+	f := newFixture(t)
+	root := f.api.addPost(f.town, f.alice, "plan")
+	reply := f.api.addPost(f.town, f.bob, "and this")
+	reply.RootId = root.Id
+	_, err := f.svc.Batch(f.alice.Id, f.town.Id, []Operation{
+		{Op: opCreate, Message: ptr("from the root"), PostID: root.Id, ReplyToThread: true},
+		{Op: opCreate, Message: ptr("from the reply"), PostID: reply.Id, ReplyToThread: true},
+	})
+	require.NoError(t, err)
+	var replies []*model.Post
+	for _, p := range f.api.created {
+		if p.RootId == root.Id {
+			replies = append(replies, p)
+		}
+	}
+	require.Len(t, replies, 1)
+	assert.Contains(t, replies[0].Message, "from the root")
+	assert.Contains(t, replies[0].Message, "from the reply")
+}
+
 func TestHistory(t *testing.T) {
 	f := newFixture(t)
 	resp, err := f.svc.Batch(f.alice.Id, f.town.Id, []Operation{
@@ -503,6 +671,14 @@ func TestIdempotency(t *testing.T) {
 	assert.Equal(t, http.StatusConflict, do("k2", conflictBody).Code)
 	assert.Empty(t, do("k2", conflictBody).Header().Get(idempotencyReplayed))
 
+	// Nor is any other error: nothing was stored, and the cause may go away.
+	invalid := `{"operations":[{"op":"create","message":""}]}`
+	assert.Equal(t, http.StatusBadRequest, do("k4", invalid).Code)
+	retried := do("k4", invalid)
+	assert.Equal(t, http.StatusBadRequest, retried.Code)
+	assert.Empty(t, retried.Header().Get(idempotencyReplayed))
+	assert.Equal(t, http.StatusOK, do("k4", body).Code, "the key was released, so another body may use it")
+
 	// A claim whose request is still running answers in_progress, until its lease ends.
 	key := idempotencyKeyPrefix + hash(f.alice.Id, http.MethodPost, "/api/v1/channels/"+f.town.Id+"/batch", "k3")[:40]
 	pending, _ := json.Marshal(&idemRecord{State: idemPending, Fingerprint: hash("", body), LeaseUntil: clock + 1000})
@@ -512,6 +688,12 @@ func TestIdempotency(t *testing.T) {
 	assert.Contains(t, busy.Body.String(), codeInProgress)
 	clock += 2000
 	assert.Equal(t, http.StatusOK, do("k3", body).Code, "a dead claim is taken over")
+
+	// A dead claim is taken over by a different body too: nothing was recorded for it.
+	key = idempotencyKeyPrefix + hash(f.alice.Id, http.MethodPost, "/api/v1/channels/"+f.town.Id+"/batch", "k5")[:40]
+	pending, _ = json.Marshal(&idemRecord{State: idemPending, Fingerprint: hash("", "something else"), LeaseUntil: clock - 1})
+	require.Nil(t, f.api.KVSet(key, pending))
+	assert.Equal(t, http.StatusOK, do("k5", body).Code)
 
 	assert.Equal(t, http.StatusBadRequest, do(strings.Repeat("k", maxIdempotencyKeyRunes+1), body).Code)
 }
@@ -551,6 +733,17 @@ func TestHTTPAgentRoutes(t *testing.T) {
 	assert.Equal(t, StatusBlocked, conflictBody.Todo.Status)
 
 	assert.Equal(t, http.StatusBadRequest, do(http.MethodPost, "/todos/"+root+"/status", `{}`).Code)
+	// A misspelled field is refused, not ignored: here it would skip the revision check.
+	rec = do(http.MethodPatch, "/todos/"+root, `{"message":"renamed","expected_revison":1}`)
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Contains(t, rec.Body.String(), "expected_revison")
+	assert.Equal(t, http.StatusBadRequest, do(http.MethodPatch, "/todos/"+root, `{"message":"a"} {"message":"b"}`).Code)
+	rec = do(http.MethodPost, "/batch", `{"operations":[{"op":"set_status","todo_id":"`+root+`","status":"done","expected_revison":1}]}`)
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	// A field of another operation is refused even with its zero value.
+	rec = do(http.MethodPost, "/batch", `{"operations":[{"op":"update","todo_id":"`+root+`","message":"x","status":""}]}`)
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Contains(t, rec.Body.String(), `\"status\" is not a field of the update operation`)
 	assert.Equal(t, http.StatusOK, do(http.MethodPost, "/todos/"+root+"/complete", `{"expected_revision":2}`).Code)
 	assert.Equal(t, http.StatusConflict, do(http.MethodPost, "/todos/"+root+"/reopen", `{"expected_revision":2}`).Code)
 

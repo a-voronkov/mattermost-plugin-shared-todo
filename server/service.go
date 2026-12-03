@@ -1,6 +1,7 @@
 package main
 
 import (
+	"net/http"
 	"sort"
 	"strings"
 
@@ -116,10 +117,7 @@ func (s *Service) channel(channelID string) (*model.Channel, error) {
 	}
 	channel, appErr := s.api.GetChannel(channelID)
 	if appErr != nil {
-		if appErr.StatusCode == 404 {
-			return nil, notFound("channel not found")
-		}
-		return nil, errors.Wrap(appErr, "failed to load channel")
+		return nil, lookupFailed(appErr, notFound("channel not found"), "the channel")
 	}
 	return channel, nil
 }
@@ -182,15 +180,25 @@ func (s *Service) checkAssignee(channel *model.Channel, assigneeID string) error
 	}
 	user, appErr := s.api.GetUser(assigneeID)
 	if appErr != nil {
-		return badRequest("unknown assignee")
+		return lookupFailed(appErr, badRequest("unknown assignee"), "the assignee")
 	}
 	if !s.assignable(user) {
 		return badRequest("this user cannot be assigned todos")
 	}
 	if _, appErr = s.api.GetChannelMember(channel.Id, assigneeID); appErr != nil {
-		return badRequest("the assignee must be a member of the channel")
+		return lookupFailed(appErr, badRequest("the assignee must be a member of the channel"), "the assignee's membership")
 	}
 	return nil
+}
+
+// lookupFailed is the answer to a failed lookup: missing, when the thing does not exist, which
+// is the caller's mistake; otherwise the lookup itself failed, a server error, so that a caller
+// retries instead of taking it as a final answer about its request.
+func lookupFailed(appErr *model.AppError, missing error, what string) error {
+	if appErr.StatusCode == http.StatusNotFound {
+		return missing
+	}
+	return errors.Wrap(appErr, "failed to load "+what)
 }
 
 // viewer renders todos for one user.

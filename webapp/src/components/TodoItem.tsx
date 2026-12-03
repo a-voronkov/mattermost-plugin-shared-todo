@@ -92,6 +92,9 @@ export function TodoItem({
     const canManageTree = canWrite && Boolean(onSetParent) && todos.length > 0;
     const statusButtonRef = useRef<HTMLButtonElement>(null);
     const statusListRef = useRef<HTMLDivElement>(null);
+    const statusWrapperRef = useRef<HTMLDivElement>(null);
+    const restoreStatusFocusRef = useRef(false);
+    const currentStatusDetails = statusDetails[todo.status] ?? statusDetails.open;
 
     useEffect(() => {
         if (!editing) {
@@ -108,6 +111,13 @@ export function TodoItem({
             statusListRef.current?.focus();
         }
     }, [blockedPrompt, statusMenuOpen]);
+
+    useEffect(() => {
+        if (!statusMenuOpen && !busy && restoreStatusFocusRef.current) {
+            restoreStatusFocusRef.current = false;
+            statusButtonRef.current?.focus();
+        }
+    }, [busy, statusMenuOpen]);
 
     const userLabel = (id: string | undefined): string => {
         if (!id) {
@@ -126,12 +136,16 @@ export function TodoItem({
         }
         inFlight.current = true;
         setBusy(true);
+        const restoreStatusFocus = statusMenuOpen;
         try {
             await operation();
             setMenuOpen(false);
             setStatusMenuOpen(false);
             setBlockedPrompt(false);
             setPickerMode('');
+            if (restoreStatusFocus) {
+                restoreStatusFocusRef.current = true;
+            }
         } catch (error) {
             if (onFailure) {
                 onFailure(error);
@@ -139,6 +153,9 @@ export function TodoItem({
                 // The list was refreshed with the current version; say why nothing changed.
                 setStatusMenuOpen(false);
                 setBlockedPrompt(false);
+                if (restoreStatusFocus) {
+                    restoreStatusFocusRef.current = true;
+                }
                 onError(t('revisionConflict'));
             } else {
                 onError(errorMessage(error));
@@ -223,6 +240,20 @@ export function TodoItem({
         setBlockedPrompt(false);
         statusButtonRef.current?.focus();
     };
+    useEffect(() => {
+        if (!statusMenuOpen) {
+            return undefined;
+        }
+        const handleDocumentMouseDown = (event: MouseEvent) => {
+            if (!statusWrapperRef.current?.contains(event.target as Node)) {
+                setStatusMenuOpen(false);
+                setBlockedPrompt(false);
+                statusButtonRef.current?.focus();
+            }
+        };
+        document.addEventListener('mousedown', handleDocumentMouseDown);
+        return () => document.removeEventListener('mousedown', handleDocumentMouseDown);
+    }, [statusMenuOpen]);
     const toggleStatusMenu = () => {
         setMenuOpen(false);
         setPickerMode('');
@@ -231,16 +262,24 @@ export function TodoItem({
         setStatusMenuOpen((open) => !open);
     };
     const chooseStatus = (status: TodoStatus) => {
-        if (status === todo.status) {
-            closeStatusMenu();
-            return;
-        }
         if (status === 'blocked') {
             setBlockedReason(todo.blocked_reason ?? '');
             setBlockedPrompt(true);
             return;
         }
+        if (status === todo.status) {
+            closeStatusMenu();
+            return;
+        }
         void run(() => onSetStatus(todo, status));
+    };
+    const confirmBlocked = () => {
+        const reason = blockedReason.trim();
+        if (todo.status === 'blocked' && reason === (todo.blocked_reason ?? '').trim()) {
+            closeStatusMenu();
+            return;
+        }
+        void run(() => onSetStatus(todo, 'blocked', reason));
     };
     const statusKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
         if (event.key === 'Escape') {
@@ -331,32 +370,26 @@ export function TodoItem({
                     </button>
                 ) : null}
             </span>
-            <div className='shared-todo-status-wrap'>
-                {canWrite ? (
+            <div ref={statusWrapperRef} className='shared-todo-status-wrap'>
+                {canWrite && !editing ? (
                     <button
                         ref={statusButtonRef}
                         type='button'
                         className={`shared-todo-status shared-todo-status--${todo.status}`}
                         disabled={busy}
-                        aria-label={t(statusDetails[todo.status].label)}
+                        aria-label={t(currentStatusDetails.label)}
                         aria-haspopup='listbox'
                         aria-expanded={statusMenuOpen}
                         aria-controls={`shared-todo-status-menu-${todo.id}`}
                         onClick={toggleStatusMenu}
-                        onKeyDown={(event) => {
-                            if (event.key === 'Enter' || event.key === ' ') {
-                                event.preventDefault();
-                                toggleStatusMenu();
-                            }
-                        }}
                     >
-                        <span aria-hidden='true'>{statusDetails[todo.status].icon}</span>
-                        <span>{t(statusDetails[todo.status].label)}</span>
+                        <span aria-hidden='true'>{currentStatusDetails.icon}</span>
+                        <span>{t(currentStatusDetails.label)}</span>
                     </button>
                 ) : (
                     <span className={`shared-todo-status shared-todo-status--${todo.status}`}>
-                        <span aria-hidden='true'>{statusDetails[todo.status].icon}</span>
-                        <span>{t(statusDetails[todo.status].label)}</span>
+                        <span aria-hidden='true'>{currentStatusDetails.icon}</span>
+                        <span>{t(currentStatusDetails.label)}</span>
                     </span>
                 )}
                 {statusMenuOpen && !blockedPrompt && (
@@ -376,6 +409,7 @@ export function TodoItem({
                                 key={status}
                                 type='button'
                                 role='option'
+                                tabIndex={-1}
                                 aria-selected={status === todo.status}
                                 className={index === activeStatusIndex ? 'active' : ''}
                                 onMouseEnter={() => setActiveStatusIndex(index)}
@@ -403,14 +437,14 @@ export function TodoItem({
                                         closeStatusMenu();
                                     } else if (event.key === 'Enter' && blockedReason.trim()) {
                                         event.preventDefault();
-                                        void run(() => onSetStatus(todo, 'blocked', blockedReason.trim()));
+                                        confirmBlocked();
                                     }
                                 }}
                             />
                         </label>
                         <div>
                             <button type='button' onClick={() => setBlockedPrompt(false)}>{t('cancel')}</button>
-                            <button type='button' className='primary' disabled={!blockedReason.trim() || busy} onClick={() => void run(() => onSetStatus(todo, 'blocked', blockedReason.trim()))}>{t('confirm')}</button>
+                            <button type='button' className='primary' disabled={!blockedReason.trim() || busy} onClick={confirmBlocked}>{t('confirm')}</button>
                         </div>
                     </div>
                 )}
@@ -471,7 +505,7 @@ export function TodoItem({
                             )}
                         </div>
                         <div className='shared-todo-item__meta'>
-                            {closed ? t('completedBy', {user: userLabel(todo.completed_by), date: formatDate(todo.completed_at)}) : t('createdBy', {user: userLabel(todo.creator_id), date: formatDate(todo.create_at)})}
+                            {closed ? t(cancelled ? 'cancelledBy' : 'completedBy', {user: userLabel(todo.completed_by), date: formatDate(todo.completed_at)}) : t('createdBy', {user: userLabel(todo.creator_id), date: formatDate(todo.create_at)})}
                             {closed && todo.auto_completed && <span className='shared-todo-auto-completed'> · {t('closedAutomatically')}</span>}
                         </div>
                     </>

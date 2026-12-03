@@ -15,6 +15,9 @@ const (
 	codeIdempotencyKeyReused = "idempotency_key_reused"
 	// codeInProgress: a request with the same Idempotency-Key is still running.
 	codeInProgress = "in_progress"
+	// codeBusy: concurrent writers kept the request from being stored; nothing was changed and
+	// the same request may simply be retried.
+	codeBusy = "busy"
 )
 
 // apiError is an error with an HTTP status that is safe to show to the user.

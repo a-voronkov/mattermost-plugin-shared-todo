@@ -1,7 +1,10 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/mattermost/mattermost/server/public/model"
@@ -49,6 +52,10 @@ type Operation struct {
 	ExternalRef   *string `json:"external_ref,omitempty"`
 	PostID        string  `json:"post_id,omitempty"`
 	ReplyToThread bool    `json:"reply_to_thread,omitempty"`
+
+	// present names the fields the operation's JSON had (see UnmarshalJSON); nil for an
+	// operation built in code.
+	present map[string]bool
 }
 
 func fieldSet(names ...string) map[string]bool {
@@ -72,8 +79,40 @@ var allowedFields = map[string]map[string]bool{
 	opDelete:    fieldSet("todo_id", "todo_ref", "expected_revision"),
 }
 
-// setFields returns the names of the fields the operation carries.
+// UnmarshalJSON decodes an operation and remembers which fields the JSON had, so that a field
+// sent with its zero value ("status": "") is still checked against allowedFields. Unknown
+// fields are refused here too: a custom decoder does not inherit the caller's setting.
+func (op *Operation) UnmarshalJSON(data []byte) error {
+	type plain Operation
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode((*plain)(op)); err != nil {
+		return err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	op.present = make(map[string]bool, len(fields))
+	for name := range fields {
+		if name != "op" {
+			op.present[name] = true
+		}
+	}
+	return nil
+}
+
+// setFields returns the names of the fields the operation carries: those its JSON had, or,
+// for an operation built in code, those that are not zero.
 func (op *Operation) setFields() []string {
+	if op.present != nil {
+		names := make([]string, 0, len(op.present))
+		for name := range op.present {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		return names
+	}
 	var names []string
 	add := func(name string, set bool) {
 		if set {
@@ -211,7 +250,10 @@ func (s *Service) prepareOp(channel *model.Channel, op *Operation, refs map[stri
 		}
 		if op.PostID != "" {
 			post, appErr := s.api.GetPost(op.PostID)
-			if appErr != nil || post.ChannelId != channel.Id || post.DeleteAt != 0 {
+			if appErr != nil {
+				return nil, lookupFailed(appErr, badRequest("the post must belong to this channel"), "the post")
+			}
+			if post.ChannelId != channel.Id || post.DeleteAt != 0 {
 				return nil, badRequest("the post must belong to this channel")
 			}
 			p.post = post
@@ -274,11 +316,20 @@ type change struct {
 	list      *ChannelTodos
 	before    map[string]*Todo  // every todo of the list before the update
 	refs      map[string]string // batch ref -> id of the todo it created
-	targets   map[string]bool   // todos the operations named or created
-	created   []string          // ids of the created todos, in operation order
-	deleted   []*Todo           // explicitly deleted todos (that existed before), as they were
-	pruned    []*Todo           // closed todos removed to respect the configured maximum
-	now       int64
+	// targets are the todos pruning must keep: named or created by an operation, or moved up
+	// by one (the subtasks of a deleted todo).
+	targets map[string]bool
+	// asked are the todos an operation itself changed; others changed automatically (a parent
+	// closed by its subtasks, a subtask moved up), which history records as auto.
+	asked   map[string]bool
+	created []string // ids of the created todos, in operation order
+	// nextCreateAt is the CreateAt of the next created todo. A batch's todos get consecutive
+	// times ending at now, so siblings keep the batch's order, but never one at or before a
+	// stored todo's (only then, for batches milliseconds apart, a little ahead of now).
+	nextCreateAt int64
+	deleted      []*Todo // explicitly deleted todos (that existed before), as they were
+	pruned       []*Todo // closed todos removed to respect the configured maximum
+	now          int64
 }
 
 func (ch *change) isCreated(id string) bool {
@@ -318,18 +369,32 @@ func (s *Service) apply(actorID string, channel *model.Channel, ops []*preparedO
 		}
 	}
 
+	creates := int64(0)
+	for _, op := range ops {
+		if op.Op == opCreate {
+			creates++
+		}
+	}
+
 	ch := &change{}
-	list, err := s.store.UpdateChannelTodos(channel.Id, func(list *ChannelTodos) error {
+	_, err := s.store.UpdateChannelTodos(channel.Id, func(list *ChannelTodos) error {
+		now := s.now()
 		*ch = change{
-			channelID: channel.Id,
-			list:      list,
-			before:    make(map[string]*Todo, len(list.Todos)),
-			refs:      map[string]string{},
-			targets:   map[string]bool{},
-			now:       s.now(),
+			channelID:    channel.Id,
+			list:         list,
+			before:       make(map[string]*Todo, len(list.Todos)),
+			refs:         map[string]string{},
+			targets:      map[string]bool{},
+			asked:        map[string]bool{},
+			now:          now,
+			nextCreateAt: now - creates + 1,
 		}
 		for _, t := range list.Todos {
 			ch.before[t.ID] = t.Clone()
+			// Never before a stored todo: a sibling created a moment ago stays first.
+			if t.CreateAt >= ch.nextCreateAt {
+				ch.nextCreateAt = t.CreateAt + 1
+			}
 		}
 		openBefore, _ := list.Counts()
 		for _, op := range ops {
@@ -350,12 +415,37 @@ func (s *Service) apply(actorID string, channel *model.Channel, ops []*preparedO
 		ch.unchanged, err = true, nil
 	}
 	if err != nil {
-		if ae, ok := asAPIError(err); ok && ae.todo != nil && list != nil {
-			ae.View = s.newViewer(actorID, channel, list).view(ae.todo)
+		if ae, ok := asAPIError(err); ok && ae.todo != nil {
+			ae.View = s.storedView(actorID, channel, ae.todo.ID)
 		}
 		return nil, err
 	}
 	return ch, nil
+}
+
+// storedView renders the todo as it is stored now, for an error about it: not as the failed
+// batch had changed it, since none of that was kept. Nil if it is not stored (any more).
+func (s *Service) storedView(userID string, channel *model.Channel, todoID string) *TodoView {
+	list, err := s.store.GetChannelTodos(channel.Id)
+	if err != nil {
+		s.api.LogWarn("Failed to load the todo an error is about", "todo_id", todoID, "err", err.Error())
+		return nil
+	}
+	todo, _ := list.Find(todoID)
+	if todo == nil {
+		return nil
+	}
+	return s.newViewer(userID, channel, list).view(todo)
+}
+
+// externalRefTaken is the error for an external_ref that other already has. If other got it
+// from this batch (created with it, or given it by an earlier operation), the batch itself is
+// contradictory; otherwise it is the stored todo the caller should adopt.
+func (ch *change) externalRefTaken(other *Todo) error {
+	if b := ch.before[other.ID]; b == nil || b.ExternalRef != other.ExternalRef {
+		return badRequest("two todos of this batch have the same external_ref")
+	}
+	return conflictAbout(codeExternalRefExists, "a todo of this channel already has this external_ref", other)
 }
 
 // applyOp applies one operation to ch.list.
@@ -374,6 +464,12 @@ func (ch *change) applyOp(op *preparedOp, actorID string, moderator bool) error 
 		return notFound("todo not found")
 	}
 	ch.targets[id] = true
+	prev := todo.Clone()
+	defer func() {
+		if !sameContent(prev, todo) {
+			ch.asked[id] = true
+		}
+	}()
 	if op.ExpectedRevision != nil {
 		if b := ch.before[id]; b != nil && b.Revision != *op.ExpectedRevision {
 			return conflictAbout(codeRevisionMismatch, "the todo was changed meanwhile", b)
@@ -393,7 +489,7 @@ func (ch *change) applyOp(op *preparedOp, actorID string, moderator bool) error 
 		}
 		if op.ExternalRef != nil && op.externalRef != todo.ExternalRef {
 			if other := list.FindByExternalRef(op.externalRef); other != nil {
-				return conflictAbout(codeExternalRefExists, "another todo of this channel has this external_ref", other)
+				return ch.externalRefTaken(other)
 			}
 			todo.ExternalRef = op.externalRef
 		}
@@ -440,9 +536,17 @@ func (ch *change) applyOp(op *preparedOp, actorID string, moderator bool) error 
 					kept = append(kept, c)
 				}
 			}
+			// Its ref keeps pointing at the deleted id, so a later operation naming it fails
+			// as "not found" instead of reading as "no parent".
 			ch.created = kept
 		} else {
 			ch.deleted = append(ch.deleted, ch.before[id])
+		}
+		// Its subtasks move up to its parent: the batch moved them, so pruning keeps them.
+		for _, t := range list.Todos {
+			if t.ParentID == id {
+				ch.targets[t.ID] = true
+			}
 		}
 		parentID := todo.ParentID
 		list.Remove(index)
@@ -461,7 +565,7 @@ func (ch *change) create(op *preparedOp, actorID string) error {
 		return err
 	}
 	if other := list.FindByExternalRef(op.externalRef); other != nil {
-		return conflictAbout(codeExternalRefExists, "a todo of this channel already has this external_ref", other)
+		return ch.externalRefTaken(other)
 	}
 
 	todo := &Todo{
@@ -475,9 +579,9 @@ func (ch *change) create(op *preparedOp, actorID string) error {
 		CreatorID:   actorID,
 		AssigneeID:  deref(op.AssigneeID),
 		Status:      StatusOpen,
-		// Todos created by one batch get consecutive times, so siblings keep the batch's order.
-		CreateAt: ch.now + int64(len(ch.created)),
+		CreateAt:    ch.nextCreateAt,
 	}
+	ch.nextCreateAt++
 	if op.AutoComplete != nil {
 		todo.AutoComplete = *op.AutoComplete
 	}
@@ -494,6 +598,7 @@ func (ch *change) create(op *preparedOp, actorID string) error {
 	}
 	ch.created = append(ch.created, todo.ID)
 	ch.targets[todo.ID] = true
+	ch.asked[todo.ID] = true
 	list.Reconcile(todo.ID, false, ch.now, actorID)
 	return nil
 }
@@ -537,9 +642,15 @@ func (s *Service) Batch(userID, channelID string, ops []Operation) (*BatchRespon
 	resp := &BatchResponse{
 		ChannelID:  channelID,
 		Revision:   ch.list.Rev,
-		Refs:       ch.refs,
+		Refs:       map[string]string{},
 		Todos:      []*TodoView{},
 		DeletedIDs: []string{},
+	}
+	for ref, id := range ch.refs {
+		// A todo the batch created and deleted again has no id to report.
+		if ch.isCreated(id) {
+			resp.Refs[ref] = id
+		}
 	}
 	if ch.unchanged {
 		return resp, nil
@@ -645,6 +756,10 @@ func (s *Service) Find(userID, channelID, externalRef, postID string) (*ListResp
 		return nil, err
 	}
 	externalRef = strings.TrimSpace(externalRef)
+	if externalRef == "" && postID == "" {
+		// An empty filter would match every todo: a lookup that finds "one" is a bug for the caller.
+		return nil, badRequest(`give a non-empty "external_ref" or "post_id"`)
+	}
 	var found []*Todo
 	for _, t := range list.Ordered(true) {
 		if (externalRef == "" || t.ExternalRef == externalRef) && (postID == "" || t.PostID == postID) {

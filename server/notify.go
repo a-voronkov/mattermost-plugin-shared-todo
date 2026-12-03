@@ -97,9 +97,44 @@ func (n *Notifier) Send(actorID string, channel *model.Channel, notices *notices
 	for _, g := range notices.dms {
 		n.todoDM("dm."+g.kind, g.key, actorID, channel, g.todos)
 	}
+	// Thread notices are collected per post; todos made from different posts of one thread
+	// share its reply, so regroup them by root post.
+	roots := map[string]string{}
+	byRoot := newNotices()
 	for _, g := range notices.threads {
-		n.threadReply("thread."+g.kind, actorID, g.todos)
+		root, known := roots[g.key]
+		if !known {
+			root = n.threadRoot(g.key, channel.Id)
+			roots[g.key] = root
+		}
+		if root == "" {
+			continue
+		}
+		for _, t := range g.todos {
+			byRoot.add(&byRoot.threads, "thread", root, g.kind, t)
+		}
 	}
+	for _, g := range byRoot.threads {
+		n.threadReply("thread."+g.kind, actorID, channel.Id, g.key, g.todos)
+	}
+}
+
+// threadRoot returns the root post of the thread the post is in, or "" when nothing should be
+// posted there.
+func (n *Notifier) threadRoot(postID, channelID string) string {
+	post, appErr := n.api.GetPost(postID)
+	if appErr != nil {
+		n.api.LogWarn("Failed to load the post of a todo for a thread reply", "post_id", postID, "err", appErr.Error())
+		return ""
+	}
+	if post.ChannelId != channelID {
+		// The thread was moved to another channel, with another audience: stay silent there.
+		return ""
+	}
+	if post.RootId != "" {
+		return post.RootId
+	}
+	return post.Id
 }
 
 // where describes the channel from the point of view of a reader with the given locale.
@@ -147,40 +182,20 @@ func (n *Notifier) todoDM(key, recipientID, actorID string, channel *model.Chann
 	n.DM(recipientID, n.message(locale, key, n.username(actorID), todos, "where", n.where(locale, channel)))
 }
 
-// threadReply posts a thread.* message about todos created from the same post in that post's
-// thread. Thread replies use the server's default language, since the readers are everyone in
-// the channel.
-func (n *Notifier) threadReply(key, actorID string, todos []*Todo) {
-	if len(todos) == 0 {
-		return
-	}
-	todo := todos[0]
-	if !todo.ReplyToThread || todo.PostID == "" {
-		return
-	}
+// threadReply posts a thread.* message about todos in the thread with the given root post.
+// Thread replies use the server's default language, since the readers are everyone in the
+// channel.
+func (n *Notifier) threadReply(key, actorID, channelID, rootID string, todos []*Todo) {
 	botID := n.botID()
-	if botID == "" {
+	if botID == "" || len(todos) == 0 {
 		return
-	}
-	post, appErr := n.api.GetPost(todo.PostID)
-	if appErr != nil {
-		n.api.LogWarn("Failed to load the post of a todo for a thread reply", "post_id", todo.PostID, "err", appErr.Error())
-		return
-	}
-	if post.ChannelId != todo.ChannelID {
-		// The thread was moved to another channel, with another audience: stay silent there.
-		return
-	}
-	rootID := post.Id
-	if post.RootId != "" {
-		rootID = post.RootId
 	}
 	locale := n.defaultLocale()
 	// The template writes "@{actor}"; the zero-width space keeps the actor from being mentioned
 	// about their own action.
 	message := n.message(locale, key, zeroWidthSpace+n.username(actorID), todos)
-	if _, appErr = n.api.CreatePost(&model.Post{UserId: botID, ChannelId: post.ChannelId, RootId: rootID, Message: message}); appErr != nil {
-		n.api.LogError("Failed to reply in a todo's thread", "post_id", todo.PostID, "err", appErr.Error())
+	if _, appErr := n.api.CreatePost(&model.Post{UserId: botID, ChannelId: channelID, RootId: rootID, Message: message}); appErr != nil {
+		n.api.LogError("Failed to reply in a todo's thread", "root_id", rootID, "err", appErr.Error())
 	}
 }
 
