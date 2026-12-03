@@ -1,0 +1,82 @@
+import React, {useEffect, useRef, useState} from 'react';
+
+import {ApiClient} from '../client';
+import type {Translator} from '../i18n';
+import {displayName} from '../selectors';
+import type {UserProfile} from '../types';
+
+interface Props {
+    channelId: string;
+    client: ApiClient;
+    t: Translator;
+    onSelect: (user: UserProfile | undefined) => void;
+    onClose: () => void;
+}
+
+export function AssigneePicker({channelId, client, t, onSelect, onClose}: Props): React.ReactElement {
+    const [term, setTerm] = useState('');
+    const [members, setMembers] = useState<UserProfile[]>([]);
+    const [active, setActive] = useState(0);
+    const [error, setError] = useState('');
+    const inputRef = useRef<HTMLInputElement>(null);
+
+    useEffect(() => {
+        inputRef.current?.focus();
+        const timer = window.setTimeout(() => {
+            void client.getMembers(channelId, term).then((result) => {
+                setMembers(result);
+                setActive(0);
+                setError('');
+            }).catch((reason: unknown) => setError(reason instanceof Error ? reason.message : String(reason)));
+        }, 250);
+        return () => window.clearTimeout(timer);
+    }, [channelId, client, term]);
+
+    const options: Array<UserProfile | undefined> = [undefined, ...members];
+    const choose = (index: number) => {
+        onSelect(options[index]);
+        onClose();
+    };
+    const onKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
+        if (event.key === 'Escape') {
+            event.preventDefault();
+            onClose();
+        } else if (event.key === 'ArrowDown') {
+            event.preventDefault();
+            setActive((value) => (value + 1) % options.length);
+        } else if (event.key === 'ArrowUp') {
+            event.preventDefault();
+            setActive((value) => (value - 1 + options.length) % options.length);
+        } else if (event.key === 'Enter') {
+            event.preventDefault();
+            choose(active);
+        }
+    };
+
+    return (
+        <div className='shared-todo-picker' role='dialog' aria-label={t('assignee')}>
+            <input ref={inputRef} value={term} placeholder={t('searchMembers')} onChange={(event) => setTerm(event.target.value)} onKeyDown={onKeyDown}/>
+            {error && (
+                <div className='shared-todo-inline-error'>
+                    <span>{error}</span>
+                    <button type='button' aria-label={t('dismiss')} onClick={() => setError('')}>×</button>
+                </div>
+            )}
+            <div className='shared-todo-picker__options' role='listbox'>
+                {options.map((user, index) => (
+                    <button
+                        type='button'
+                        role='option'
+                        aria-selected={index === active}
+                        className={index === active ? 'active' : ''}
+                        key={user?.id ?? 'nobody'}
+                        onMouseEnter={() => setActive(index)}
+                        onClick={() => choose(index)}
+                    >
+                        {user ? `${displayName(user, t('someone'))} (@${user.username})` : t('nobody')}
+                    </button>
+                ))}
+            </div>
+        </div>
+    );
+}

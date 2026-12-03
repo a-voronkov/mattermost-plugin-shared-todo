@@ -1,0 +1,43 @@
+{
+  "name": "mattermost-plugin-shared-todo-webapp",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "build": "webpack --mode=production",
+    "debug": "webpack --mode=development --watch",
+    "lint": "eslint .",
+    "check-types": "tsc --noEmit",
+    "test": "jest"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@babel/core": "7.29.17",
+    "@babel/preset-env": "7.29.17",
+    "@babel/preset-react": "7.29.17",
+    "@babel/preset-typescript": "7.29.17",
+    "@testing-library/dom": "10.4.2",
+    "@testing-library/react": "16.3.3",
+    "@types/jest": "29.5.14",
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
+    "babel-jest": "29.7.0",
+    "babel-loader": "10.1.1",
+    "css-loader": "7.1.5",
+    "eslint": "9.39.5",
+    "eslint-plugin-react": "7.37.5",
+    "eslint-plugin-react-hooks": "7.1.1",
+    "jest": "29.7.0",
+    "jest-environment-jsdom": "29.7.0",
+    "react": "19.2.9",
+    "react-dom": "19.2.9",
+    "react-redux": "9.2.0",
+    "redux": "5.0.1",
+    "sass": "1.108.2",
+    "sass-loader": "17.1.1",
+    "style-loader": "4.0.0",
+    "typescript": "5.9.3",
+    "typescript-eslint": "8.74.0",
+    "webpack": "5.113.0",
+    "webpack-cli": "7.3.1"
+  }
+}
