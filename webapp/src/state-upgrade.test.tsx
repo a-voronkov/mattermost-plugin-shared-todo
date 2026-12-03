@@ -1,5 +1,5 @@
 import React from 'react';
-import {fireEvent, render, screen, waitFor} from '@testing-library/react';
+import {act, fireEvent, render, screen, waitFor} from '@testing-library/react';
 import {Provider} from 'react-redux';
 import {createStore} from 'redux';
 
@@ -88,4 +88,45 @@ it('preserves the source-linked add form and profiles without mutating the old s
 it('does not discard a current-format draft on unrelated host actions', () => {
     const draft = reducer(initialState, openAddForm('New draft', 'post2'));
     expect(reducer(draft, {type: 'host/unrelated-event'} as never)).toBe(draft);
+});
+
+// Wire-format actions from the released v0.2 data loaders. Keep these literal: an
+// outstanding old bundle's closure does not start using the new action creators.
+it.each(['channel', 'assigned'] as const)('keeps fresh %s pages when a pending v0.2 request completes after upgrade', async (target) => {
+    let finishLegacy!: () => void;
+    const pending = new Promise<void>((resolve) => { finishLegacy = resolve; });
+    const store = upgradeStore();
+    const legacyResponse = target === 'assigned' ? {todos: [{...todo, message: 'Stale assignment'}]} : {
+        channel_id: 'channel1', revision: 1, todos: [{...todo, message: 'Stale channel task'}], open_count: 1, done_count: 0, can_write: true,
+    };
+    const legacyCompletion = pending.then(() => store.dispatch({type: `shared-todo/${target}-received`, response: legacyResponse} as never));
+    if (target === 'assigned') {
+        store.dispatch(setTab('assigned'));
+    }
+    render(<Provider store={store}><SidebarRight/></Provider>);
+    const freshMessage = target === 'assigned' ? 'Fresh assignment' : 'Existing channel task';
+    await waitFor(() => expect(screen.getByText(freshMessage)).not.toBeNull());
+    const fresh = store.getState()[pluginStateKey];
+    await act(async () => {
+        finishLegacy();
+        await legacyCompletion;
+    });
+    expect(store.getState()[pluginStateKey]).toBe(fresh);
+    expect(screen.getByText(freshMessage)).not.toBeNull();
+});
+
+it.each(['channel', 'assigned'] as const)('ignores late v0.2 %s request/error actions after loading current pages', async (target) => {
+    const store = upgradeStore();
+    if (target === 'assigned') {
+        store.dispatch(setTab('assigned'));
+    }
+    render(<Provider store={store}><SidebarRight/></Provider>);
+    await waitFor(() => expect(screen.getByText(target === 'assigned' ? 'Fresh assignment' : 'Existing channel task')).not.toBeNull());
+    const fresh = store.getState()[pluginStateKey];
+    act(() => {
+        store.dispatch({type: `shared-todo/${target}-requested`, channelId: 'channel1'} as never);
+        store.dispatch({type: `shared-todo/${target}-failed`, channelId: 'channel1', error: 'Late legacy failure'} as never);
+    });
+    expect(store.getState()[pluginStateKey]).toBe(fresh);
+    expect(screen.queryByText('Late legacy failure')).toBeNull();
 });
